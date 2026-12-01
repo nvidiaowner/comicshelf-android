@@ -9,6 +9,8 @@
 //    下每条连接 ~12s），只持 g_autosync_mtx、绝不持 g_bridge_mtx——否则主线程
 //    任一 JNI 调用（含首帧前的 nativeLibraries）会被堵死：这就是离线冷启动
 //    黑屏 12s 的根因。锁序恒为 g_autosync_mtx → g_bridge_mtx（无反向路径）。
+//  * nativeBookEhViewer opens its own archive on the EH worker, without accessing
+//    LibraryManager or holding g_bridge_mtx during SMB IO.
 // Hot paths (paging window, cover polling, page bytes) exchange packed
 // primitive arrays instead of JSON to keep the per-call cost tiny.
 #include "core/library.h"
@@ -643,6 +645,17 @@ Java_com_comicshelf_app_core_NativeBridge_nativeCount(JNIEnv* env, jobject, jlon
                              recursive == JNI_TRUE, fav_only == JNI_TRUE, read_state);
 }
 
+JNIEXPORT jlong JNICALL
+Java_com_comicshelf_app_core_NativeBridge_nativeRandomBookId(JNIEnv* env, jobject, jlong lib_id,
+                                                            jstring search, jstring dir_rel,
+                                                            jboolean recursive, jboolean fav_only,
+                                                            jint read_state, jlong exclude_id) {
+    std::lock_guard<std::mutex> lk(g_bridge_mtx);
+    if (!g_core.lib) return 0;
+    return g_core.lib->db().random_book_id(lib_id, to_std(env, search), to_std(env, dir_rel),
+                                          recursive == JNI_TRUE, fav_only == JNI_TRUE, read_state, exclude_id);
+}
+
 // Object[6]: long[] ids, String[] titles, int[] favorite, int[] readState,
 //            int[] lastPage, int[] pages. (kind/size/mtime not needed by the UI.)
 JNIEXPORT jobjectArray JNICALL
@@ -690,6 +703,25 @@ Java_com_comicshelf_app_core_NativeBridge_nativeBookFileName(JNIEnv* env, jobjec
     std::lock_guard<std::mutex> lk(g_bridge_mtx);
     if (!g_core.lib) return env->NewStringUTF("");
     return from_std(env, g_core.lib->book_file_name(book_id));
+}
+
+// Matching owns this archive instance. No LibraryManager / g_bridge_mtx: SMB IO must not stall UI calls.
+JNIEXPORT jbyteArray JNICALL
+Java_com_comicshelf_app_core_NativeBridge_nativeBookEhViewer(JNIEnv* env, jobject, jstring path) {
+    const std::string p = to_std(env, path);
+    if (paths::is_pdf_ext(paths::lower_ext(paths::from_utf8(p)))) return nullptr;
+    std::string error;
+    auto archive = open_archive_path(p, &error);
+    if (!archive) {
+        env->ThrowNew(env->FindClass("java/io/IOException"), error.c_str());
+        return nullptr;
+    }
+    std::vector<uint8_t> bytes;
+    if (!archive->read_named(".ehviewer", bytes)) return nullptr;
+    auto out = env->NewByteArray((jsize)bytes.size());
+    if (out && !bytes.empty()) env->SetByteArrayRegion(out, 0, (jsize)bytes.size(),
+                                                     reinterpret_cast<const jbyte*>(bytes.data()));
+    return out;
 }
 
 JNIEXPORT jstring JNICALL
@@ -926,6 +958,13 @@ Java_com_comicshelf_app_core_NativeBridge_nativeBookMeta(JNIEnv* env, jobject, j
     if (b.id == 0) return nullptr;
     std::vector<int> v{b.pages, b.last_page, (int)b.kind, b.read_state};
     return to_int_array(env, v);
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_comicshelf_app_core_NativeBridge_nativeBookFavorite(JNIEnv*, jobject, jlong book_id) {
+    std::lock_guard<std::mutex> lk(g_bridge_mtx);
+    if (!g_core.lib) return JNI_FALSE;
+    return find_book(book_id).favorite ? JNI_TRUE : JNI_FALSE;
 }
 
 // Local path for APIs that require a seekable file. SMB downloads happen

@@ -1,9 +1,13 @@
 package com.comicshelf.app.ehmeta
 
 import android.util.Log
+import android.net.Uri
 import com.comicshelf.app.util.AppContextHolder
+import com.comicshelf.app.util.SystemDocument
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.runBlocking
 import java.io.File
 import java.util.concurrent.Executors
 
@@ -12,7 +16,7 @@ import java.util.concurrent.Executors
  * - 独立单线程 MIN_PRIORITY 执行器（结构化保障"零性能损坏"）；
  * - 单实例串行（防与扫描/用户操作叠加）；
  * - StateFlow 状态暴露（S3 UI 直接消费）；
- * - 零启动触点：本 object 不引用任何启动路径；首次使用才初始化。
+ * - 已导入数据的匹配策略升级在后台完成，不阻塞书架。
  */
 object EhEngine {
 
@@ -83,6 +87,9 @@ object EhEngine {
     var matchVersion = 0
         private set
 
+    private val _titleVersion = MutableStateFlow(0)
+    val titleVersion: StateFlow<Int> = _titleVersion
+
     @Volatile
     private var query: EhTagQuery? = null
 
@@ -111,26 +118,29 @@ object EhEngine {
             runCatching { query?.close() }
             query = null
         }
+        _titleVersion.update { it + 1 }
     }
 
     // ---------------------------------------------------------------- 便捷作业（设置段/调试驱动共用）
 
     /** 导入数据包 + 建索引；成功后**自动触发一次匹配**（S2 发现：卸载/重导入会清空 match.db）。
      *  @return 启动是否被接受（false = 已有作业在跑） */
-    fun startImport(onLog: (String) -> Unit = {}): Boolean = submit("import") {
+    fun startImport(selected: Uri? = null, onLog: (String) -> Unit = {}): Boolean = submit("import") {
         setPhase(EhPhase.Importing("start", 0))
-        val pkg = EhMetaManager.locatePackage()
-        if (pkg == null) {
+        val location = selected?.toString() ?: EhMetaManager.locatePackage()?.path
+        if (location == null) {
             setPhase(EhPhase.NotLoaded)
             onLog("未找到数据包（候选目录: ${EhMetaManager.candidateDirs().joinToString { it.path }}）")
             return@submit
         }
-        val keys = EhMetaManager.import(pkg, { stage, pct ->
-            setPhase(EhPhase.Importing(stage, pct))
-            onLog("import $stage $pct%")
-        }) { cancelRequested }
+        val keys = SystemDocument.withFile(location) { pkg ->
+            EhMetaManager.import(pkg, { stage, pct ->
+                setPhase(EhPhase.Importing(stage, pct))
+                onLog("import $stage $pct%")
+            }) { cancelRequested }
+        }
         resetTagQuery()
-        onLog("导入完成: ${pkg.name} → keys=$keys")
+        onLog("导入完成：$keys 个索引键")
         refresh()
         // 导入后自动匹配（后台低优先级；可取消）：无匹配数据时 tag 视图/面板为空
         if (!cancelRequested) {
@@ -159,12 +169,10 @@ object EhEngine {
                 val libDb = File(AppContextHolder.app.filesDir, "data/library.db")
                 // v2 迁移（P-M9/P-M10）：算法换代 → force 全量重算（合成 gid 行保号）；已删位图改投
                 val force = store.algoVersion() != EhMetaManager.MATCH_ALGO_VERSION
-                val gids = runCatching { EhGidIndex(File(dir, "ehmeta.db")) }.getOrNull()
                 val st = EhMatcher().run(libDb, idx, store, { done, total ->
                     setPhase(EhPhase.Matching(done, total))
                 }, { cancelRequested }, force = force,
-                    isExpunged = EhMetaManager.expungedPredicate(), gids = gids)
-                runCatching { gids?.close() }
+                    isExpunged = EhMetaManager.expungedPredicate())
                 if (force || st.newlyMatched > 20_000) {
                     val t0 = System.currentTimeMillis()
                     runCatching { store.vacuum() }
@@ -175,35 +183,32 @@ object EhEngine {
                     store.writeLocalStats(File(dir, "localstats.bin"))
                 }.onFailure { Log.w(TAG, "localstats 写入失败: ${it.message}") }
                 matchVersion++      // 本地统计失效（tag 查询层下轮自载）
+                _titleVersion.update { it + 1 }
                 onLog("match 完成: total=${st.total} matched=${st.matched} newly=${st.newlyMatched} " +
                     "force=$force wall=${st.elapsedMs}ms")
             }
         }
     }
 
-    /**
-     * v2 升级（幂等）：keys 版本过期 → 后台原地重建 keys.bin + force 全量重匹配。
-     * 挂点（P-M9）：设置页进入 / 标签页 activate —— 用户使用路径触发，零启动触点。
-     * 未导入/已最新时零动作；作业在 MIN_PRIORITY 单线程、可取消。
-     */
+    /** 已导入数据的幂等升级：仅索引变化时重建 keys，匹配策略变化时重匹旧记录。 */
     fun ensureUpToDate(onLog: (String) -> Unit = {}): Boolean = submit("upgrade") {
         upgradeInner(onLog)
     }
 
     /** 升级核心体（调用方保证串行：submit 作业内 或 调试驱动 receiver 内）。验收驱动共用。 */
     fun upgradeInner(onLog: (String) -> Unit) {
-        if (!EhMetaManager.keysStale()) {
-            onLog("upgrade: 无需（索引已是最新）")
-            return
+        val keysStale = EhMetaManager.keysStale()
+        if (!keysStale && !EhMetaManager.matchesStale() &&
+            !runBlocking { tagQuery()?.hasUnindexedBooks() ?: false }) return
+        if (keysStale) {
+            setPhase(EhPhase.Importing("index-upgrade", 0))
+            val keys = EhMetaManager.rebuildIndex({ stage, pct ->
+                setPhase(EhPhase.Importing(stage, pct))
+            }) { cancelRequested }
+            onLog("upgrade: 索引已升级 keys=$keys")
         }
-        setPhase(EhPhase.Importing("index-upgrade", 0))
-        val keys = EhMetaManager.rebuildIndex({ stage, pct ->
-            setPhase(EhPhase.Importing(stage, pct))
-        }) { cancelRequested }
-        onLog("upgrade: 索引已升级 keys=$keys")
-        refresh()
         if (!cancelRequested) {
-            runCatching { runMatchInner(onLog) }
+            runMatchInner(onLog)
         }
     }
 
@@ -225,16 +230,15 @@ object EhEngine {
             EhMatchStore(dir).use { store ->
                 val libDb = File(AppContextHolder.app.filesDir, "data/library.db")
                 val force = store.algoVersion() != EhMetaManager.MATCH_ALGO_VERSION
-                val gids = runCatching { EhGidIndex(File(dir, "ehmeta.db")) }.getOrNull()
                 val st = EhMatcher().run(libDb, idx, store, onProgress, { cancelRequested },
-                    force = force, isExpunged = EhMetaManager.expungedPredicate(), gids = gids)
-                runCatching { gids?.close() }
+                    force = force, isExpunged = EhMetaManager.expungedPredicate())
                 if (force || st.newlyMatched > 20_000) {
                     runCatching { store.vacuum() }
                 }
                 runCatching { store.setAlgoVersion(EhMetaManager.MATCH_ALGO_VERSION) }
                 runCatching { store.writeLocalStats(File(dir, "localstats.bin")) }
                 matchVersion++
+                _titleVersion.update { it + 1 }
                 return st
             }
         }

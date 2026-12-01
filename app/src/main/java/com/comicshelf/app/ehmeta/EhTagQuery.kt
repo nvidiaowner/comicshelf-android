@@ -18,10 +18,10 @@ import java.util.concurrent.Executors
  *
  * 性能模型（避开跨库 SQL join；mmap/索引点查为主）：
  *  1) posting(rid)：tag→gid 升序数组（(rid,gid) 索引顺序扫描；LRU ≤6 条）
- *  2) 本地统计：一次 GROUP BY gid 扫描得 (gid, 路径数) 平行数组（会话缓存；匹配后失效）
+ *  2) 从本地匹配索引取得候选 gid（会话缓存；匹配后失效）
  *  3) 交集 = 全部列表按大小升序 rarest-first 归并（含本地 gid 集）
- *  4) 结果 = 交集 ∩ 本地 → 按 gid 降序（新 gallery 在前）；计数=路径数前缀和（1:N 精确）
- *  5) 分页 = 前缀和二分定位 → 逐 gid 展开路径（ix_matches_gid）→ 逐 path 取行（ix_books_path）
+ *  4) 按 gid 降序展开匹配路径，只保留当前书库里的书；总数和分页使用同一组书 ID。
+ *  5) 分页按 ID 回读书架数据，不再次使用可能过期的匹配路径。
  *
  * 纪律：绝不在 CoreDispatcher 上执行（书架分页红线）；亦不复用匹配执行器；
  * 查询串行于本类专属单线程执行器（毫秒级点查，无长事务）。
@@ -37,10 +37,11 @@ class EhTagQuery(
         val nameZh: String?, val cnt: Long,
     )
 
-    /** 一次 tag 集查询的全部结果（gid 降序 + 每 gid 的本地路径数 + 总路径数） */
-    class Result(val gids: LongArray, val counts: IntArray, val total: Int) {
-        val isEmpty: Boolean get() = total == 0
+    class Result internal constructor(internal val books: List<EhTagHit>) {
+        val total: Int get() = books.size
     }
+
+    data class Page(val rows: List<BookCell>, val nextOffset: Int)
 
     private val exec = Executors.newSingleThreadExecutor { r ->
         Thread(r, "eh-query").apply { priority = Thread.NORM_PRIORITY }
@@ -56,10 +57,8 @@ class EhTagQuery(
 
     // ---- 会话缓存 ----
     private var localGids: LongArray = LongArray(0)
-    private var localCounts: IntArray = IntArray(0)
     private var localVersion = -1
     private val postingCache = LinkedHashMap<Long, LongArray>(8, 0.75f, true)
-    private val multiPathCache = HashMap<Long, Array<String>>()   // 多路径 gid 的路径展开（页面级）
 
     /** 版本容错：旧包（无 cnt 列）→ 频次按 0（列表退化按名称序，功能可用而非报错） */
     private val hasCnt: Boolean = runCatching {
@@ -97,21 +96,13 @@ class EhTagQuery(
         val sb = StringBuilder(
             "SELECT rid, ns, name, IFNULL(name_zh,''), $cntCol FROM tag"
         )
-        val args = ArrayList<String>()
-        val where = ArrayList<String>()
-        val q = query?.trim()
-        // 搜索存在时跨命名空间（ns 过滤仅在浏览态生效：避免"在语言 ns 下搜 female tag 得 0"的困惑）
-        if (q.isNullOrEmpty() && !ns.isNullOrEmpty()) { where.add("ns=?"); args.add(ns) }
-        if (!q.isNullOrEmpty()) {
-            where.add("(name LIKE ? OR IFNULL(name_zh,'') LIKE ?)")
-            args.add("%$q%"); args.add("%$q%")
-        }
-        if (where.isNotEmpty()) sb.append(" WHERE ").append(where.joinToString(" AND "))
+        val filter = tagPickerFilter(ns, query)
+        sb.append(filter.where)
         // 频次降序（旧包无 cnt → 退化为名称序；注意 "ORDER BY 0" 非法，须换整个子句）
         sb.append(" ORDER BY ").append(if (hasCnt) "$cntCol DESC, name" else "name")
             .append(" LIMIT ").append(limit.coerceIn(1, 2000))
         val out = ArrayList<TagEntry>(minOf(limit, 512))
-        meta.rawQuery(sb.toString(), args.toTypedArray()).use { c ->
+        meta.rawQuery(sb.toString(), filter.args.toTypedArray()).use { c ->
             while (c.moveToNext()) {
                 out.add(TagEntry(c.getLong(0), c.getString(1), c.getString(2),
                     c.getString(3).ifEmpty { null }, c.getLong(4)))
@@ -137,16 +128,10 @@ class EhTagQuery(
 
     // ---------------------------------------------------------------- L1 结果集
 
-    /** 匹配代际（EhEngine 在匹配完成后 +1）→ 本地统计失效 */
-    fun invalidateLocal() {
-        localVersion = -1
-        multiPathCache.clear()
-    }
-
-    /** 计算 tag 集（AND）的本地结果：交集 → 本地 → gid 降序 + 路径数前缀（1:N 精确） */
+    /** 计算 tag 集（AND）的本地结果，只计入当前书库中确实存在的书。 */
     suspend fun result(rids: LongArray, version: Int): Result = io {
         ensureLocal(version)
-        if (rids.isEmpty() || localGids.isEmpty()) return@io Result(LongArray(0), IntArray(0), 0)
+        if (rids.isEmpty() || localGids.isEmpty()) return@io Result(emptyList())
         // rarest-first：全部列表（各 tag posting + 本地 gid 集）按大小升序归并求交
         val lists = ArrayList<LongArray>(rids.size + 1)
         for (r in rids) lists.add(posting(r))
@@ -155,58 +140,68 @@ class EhTagQuery(
         var acc = lists[0]
         for (i in 1 until lists.size) {
             acc = intersect(acc, lists[i])
-            if (acc.isEmpty()) return@io Result(LongArray(0), IntArray(0), 0)
+            if (acc.isEmpty()) return@io Result(emptyList())
         }
-        // 计数：本地 gid → 路径数（平行数组二分）
-        val gidsAsc = acc
-        val countsAsc = IntArray(gidsAsc.size)
-        var total = 0
-        for (i in gidsAsc.indices) {
-            val c = localCountOf(gidsAsc[i])
-            countsAsc[i] = c
-            total += c
+        val hits = ArrayList<EhTagHit>()
+        for (batch in acc.reversed().chunked(256)) {
+            val candidates = match.rawQuery(
+                "SELECT gid, path FROM matches WHERE gid IN (${placeholders(batch.size)}) " +
+                    "ORDER BY gid DESC, path",
+                batch.map(Long::toString).toTypedArray(),
+            ).use { c -> buildList { while (c.moveToNext()) add(EhTagPath(c.getLong(0), c.getString(1))) } }
+            val live = HashMap<String, MutableList<Long>>()
+            for (paths in candidates.map { it.path }.chunked(256)) {
+                lib.rawQuery(
+                    "SELECT path, id FROM books WHERE path IN (${placeholders(paths.size)}) ORDER BY id",
+                    paths.toTypedArray(),
+                ).use { c ->
+                    while (c.moveToNext()) live.getOrPut(c.getString(0)) { ArrayList(1) }.add(c.getLong(1))
+                }
+            }
+            hits.addAll(liveTagHits(candidates, live))
         }
-        // 显示序 = gid 降序（新在前）
-        val n = gidsAsc.size
-        val gids = LongArray(n)
-        val counts = IntArray(n)
-        for (i in 0 until n) {
-            gids[i] = gidsAsc[n - 1 - i]
-            counts[i] = countsAsc[n - 1 - i]
-        }
-        Result(gids, counts, total)
+        Result(hits)
     }
 
-    /** 一页书架行（≤ limit 个路径展开为 BookCell；多路径 gid 全部展开） */
-    suspend fun page(res: Result, offset: Int, limit: Int): List<BookCell> = io {
-        if (offset >= res.total) return@io emptyList()
-        val out = ArrayList<BookCell>(limit + 4)
-        // 定位起始 (gid 下标, 该 gid 内已跳过的路径数)
-        var acc = 0
-        var gi = 0
-        while (gi < res.gids.size && acc + res.counts[gi] <= offset) {
-            acc += res.counts[gi]
-            gi++
-        }
-        var skip = offset - acc
-        while (gi < res.gids.size && out.size < limit) {
-            val gid = res.gids[gi]
-            val paths = pathsOfGid(gid)          // 索引点查（含多路径）
-            var k = skip
-            while (k < paths.size && out.size < limit) {
-                rowOfPath(paths[k])?.let { out.add(it) }
-                k++
+    /** 书库改名/新增后做增量匹配；gid 为 NULL 的已检查路径也算已入索引。 */
+    suspend fun hasUnindexedBooks(): Boolean = io {
+        lib.rawQuery("SELECT DISTINCT path FROM books", null).use { c ->
+            while (c.moveToNext()) {
+                val paths = ArrayList<String>(256)
+                do { paths.add(c.getString(0)) } while (paths.size < 256 && c.moveToNext())
+                val known = match.rawQuery(
+                    "SELECT COUNT(*) FROM matches WHERE path IN (${placeholders(paths.size)})",
+                    paths.toTypedArray(),
+                ).use { it.moveToFirst(); it.getInt(0) }
+                if (known < paths.size) return@io true
             }
-            skip = 0
-            gi++
         }
-        out
+        false
+    }
+
+    /** 按已消费的 ID 续页；查询后又有文件删掉时也不会重复读同一页。 */
+    suspend fun page(res: Result, offset: Int, limit: Int): Page = io {
+        val out = ArrayList<Pair<BookCell, Long>>(limit + 4)
+        var next = offset
+        while (next < res.total && out.size < limit) {
+            val hit = res.books[next++]
+            rowOfBook(hit.bookId)?.let { out.add(it to hit.gid) }
+        }
+        val titles = metadataTitles(meta, out.map { it.second }.distinct())
+        Page(out.map { (cell, gid) ->
+            cell.copy(title = EhDisplayTitle.resolve(cell.title, titles[gid]))
+        }, next)
     }
 
     // ---------------------------------------------------------------- 书籍面板
 
     /** 一本书的 E-Hentai 匹配信息（gid / 图库标题 / 全部 tag） */
-    data class BookEhInfo(val gid: Long, val ehTitle: String?, val tags: List<TagEntry>)
+    data class BookEhInfo(
+        val gid: Long, val ehTitle: String?, val tags: List<TagEntry>,
+        val category: String? = null, val rating: Double? = null,
+        val posted: Long? = null, val filesize: Long? = null,
+        val metadataMissing: Boolean = false,
+    )
 
     suspend fun pathOfBookId(bookId: Long): String? = io {
         lib.rawQuery("SELECT path FROM books WHERE id=?", arrayOf(bookId.toString())).use { c ->
@@ -221,9 +216,13 @@ class EhTagQuery(
             if (c.moveToFirst()) gid = c.getLong(0)
         }
         if (gid < 0) return@io BookEhInfo(-1, null, emptyList())
-        var ehTitle: String? = null
-        meta.rawQuery("SELECT text FROM title WHERE gid=? LIMIT 1", arrayOf(gid.toString())).use { c ->
-            if (c.moveToFirst()) ehTitle = c.getString(0)
+        val ehTitle = metadataTitles(meta, listOf(gid))[gid]
+        val gallery = meta.rawQuery("SELECT category,rating,posted,filesize FROM gallery WHERE gid=?",
+            arrayOf(gid.toString())).use { cursor ->
+            if (cursor.moveToFirst()) BookEhInfo(gid, ehTitle, emptyList(),
+                cursor.getString(0), if (cursor.isNull(1)) null else cursor.getDouble(1),
+                if (cursor.isNull(2)) null else cursor.getLong(2), if (cursor.isNull(3)) null else cursor.getLong(3))
+            else BookEhInfo(gid, ehTitle, emptyList(), metadataMissing = true)
         }
         val out = ArrayList<TagEntry>(32)
         meta.rawQuery(
@@ -240,7 +239,7 @@ class EhTagQuery(
         val nsIdx = HashMap<String, Int>(EH_NS_ORDER.size * 2)
         EH_NS_ORDER.forEachIndexed { i, p -> nsIdx[p.first] = i }
         out.sortWith(compareBy({ nsIdx[it.ns] ?: 99 }, { -it.cnt }))
-        BookEhInfo(gid, ehTitle, out)
+        gallery.copy(tags = out)
     }
 
     // ---------------------------------------------------------------- 内部
@@ -248,48 +247,33 @@ class EhTagQuery(
     private fun ensureLocal(version: Int) {
         if (version == localVersion && localGids.isNotEmpty()) return
         // 快路径：localstats.bin（匹配作业尾部落盘；mtime ≥ match.db 才可信）
-        tryLoadLocalStats()?.let { (g, c) ->
+        tryLoadLocalStats()?.let { g ->
             localGids = g
-            localCounts = c
             localVersion = version
-            multiPathCache.clear()
             return
         }
-        val g = ArrayList<Long>(512); val c = ArrayList<Int>(512)
+        val g = ArrayList<Long>(512)
         match.rawQuery(
-            "SELECT gid, COUNT(*) FROM matches WHERE gid IS NOT NULL GROUP BY gid ORDER BY gid",
+            "SELECT DISTINCT gid FROM matches WHERE gid IS NOT NULL ORDER BY gid",
             null,
         ).use { cur ->
-            while (cur.moveToNext()) { g.add(cur.getLong(0)); c.add(cur.getInt(1)) }
+            while (cur.moveToNext()) g.add(cur.getLong(0))
         }
         localGids = g.toLongArray()
-        localCounts = c.toIntArray()
         localVersion = version
-        multiPathCache.clear()
     }
 
     /** 读 localstats.bin（[magic 'ELS1'][u64 gid LE][u32 cnt LE] ×N） */
-    private fun tryLoadLocalStats(): Pair<LongArray, IntArray>? = runCatching {
+    private fun tryLoadLocalStats(): LongArray? = runCatching {
         val f = File(matchFile.parentFile, "localstats.bin")
         if (!f.isFile || f.lastModified() < matchFile.lastModified()) return null
         val bytes = f.readBytes()
         if (bytes.size < 4 || bytes[0] != 0x45.toByte()) return null
         val n = (bytes.size - 4) / 12
         if (n == 0) return null
-        val g = LongArray(n)
-        val c = IntArray(n)
         val bb = java.nio.ByteBuffer.wrap(bytes).order(java.nio.ByteOrder.LITTLE_ENDIAN)
-        for (i in 0 until n) {
-            g[i] = bb.getLong(4 + i * 12)
-            c[i] = bb.getInt(4 + i * 12 + 8)
-        }
-        g to c
+        LongArray(n) { i -> bb.getLong(4 + i * 12) }
     }.getOrNull()
-
-    private fun localCountOf(gid: Long): Int {
-        val i = java.util.Arrays.binarySearch(localGids, gid)
-        return if (i >= 0) localCounts[i] else 0
-    }
 
     private fun posting(rid: Long): LongArray {
         postingCache[rid]?.let { return it }
@@ -320,25 +304,15 @@ class EhTagQuery(
         return out.toLongArray()
     }
 
-    private fun pathsOfGid(gid: Long): Array<String> {
-        multiPathCache[gid]?.let { return it }
-        val out = ArrayList<String>(2)
-        match.rawQuery("SELECT path FROM matches WHERE gid=?", arrayOf(gid.toString())).use { c ->
-            while (c.moveToNext()) out.add(c.getString(0))
-        }
-        val arr = out.toTypedArray()
-        if (multiPathCache.size > 512) multiPathCache.clear()
-        multiPathCache[gid] = arr
-        return arr
-    }
+    private fun placeholders(size: Int) = List(size) { "?" }.joinToString(",")
 
     /** 单行书架数据（含 book_meta 徽标字段） */
-    private fun rowOfPath(path: String): BookCell? {
+    private fun rowOfBook(id: Long): BookCell? {
         lib.rawQuery(
             "SELECT b.id, b.title, IFNULL(bm.favorite,0), IFNULL(bm.read_state,0), " +
                 "IFNULL(bm.last_page,0), b.pages " +
-                "FROM books b LEFT JOIN book_meta bm ON bm.book_id=b.id WHERE b.path=?",
-            arrayOf(path),
+                "FROM books b LEFT JOIN book_meta bm ON bm.book_id=b.id WHERE b.id=?",
+            arrayOf(id.toString()),
         ).use { c ->
             if (!c.moveToFirst()) return null
             return BookCell(c.getLong(0), c.getString(1), c.getLong(2) != 0L,

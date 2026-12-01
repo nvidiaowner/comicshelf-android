@@ -87,6 +87,10 @@ object NativeBridge {
               favOnly: Boolean, readState: Int): Long =
         nativeCount(libId, search, dirRel, recursive, favOnly, readState)
 
+    fun randomBookId(libId: Long, search: String, dirRel: String, recursive: Boolean,
+                     favOnly: Boolean, readState: Int, excludeId: Long): Long =
+        nativeRandomBookId(libId, search, dirRel, recursive, favOnly, readState, excludeId)
+
     /** Object[6]: long[] ids, String[] titles, int[] fav, int[] readState, int[] lastPage, int[] pages */
     fun page(libId: Long, search: String, sort: Int, desc: Boolean, offset: Long, limit: Int,
              dirRel: String, recursive: Boolean, favOnly: Boolean, readState: Int): Array<Any?>? =
@@ -98,6 +102,9 @@ object NativeBridge {
 
     /** 单本完整文件名(书名 + ".扩展名"; 目录型书籍无扩展名)。长按菜单"导出书名"用。 */
     fun bookFileName(bookId: Long): String = nativeBookFileName(bookId)
+
+    /** Match-worker IO only. Reads .ehviewer from ZIP/CBZ, RAR/CBR or an image folder; absent => null. */
+    fun bookEhViewer(path: String): ByteArray? = nativeBookEhViewer(path)
 
     // ---- covers -----------------------------------------------------------
     /** Object[3]: int[1] status (2 = ready), int[2] {w,h}, byte[] rgba */
@@ -130,6 +137,7 @@ object NativeBridge {
     fun bookPath(bookId: Long): String? = nativeBookPath(bookId)
     /** [pages, lastPage, kind, readState] or null；readState: 0=未读,1=在读,2=读完 */
     fun bookMeta(bookId: Long): IntArray? = nativeBookMeta(bookId)
+    fun bookFavorite(bookId: Long): Boolean = nativeBookFavorite(bookId)
     /** Seekable local path; SMB books are downloaded to the archive cache on first use. */
     fun materializeBook(bookId: Long): String? = nativeMaterializeBook(bookId)
     fun setBookPageCount(bookId: Long, pages: Int) = nativeSetBookPages(bookId, pages)
@@ -301,12 +309,15 @@ object NativeBridge {
     private external fun nativeAutoSyncStatus(recheck: Boolean): String
     private external fun nativeCount(libId: Long, search: String, dirRel: String,
                                      recursive: Boolean, favOnly: Boolean, readState: Int): Long
+    private external fun nativeRandomBookId(libId: Long, search: String, dirRel: String,
+                                          recursive: Boolean, favOnly: Boolean, readState: Int, excludeId: Long): Long
     private external fun nativePage(libId: Long, search: String, sort: Int, desc: Boolean,
                                     offset: Long, limit: Int, dirRel: String, recursive: Boolean,
                                     favOnly: Boolean, readState: Int): Array<Any?>?
     private external fun nativeChildDirs(libId: Long, parentRel: String): String
     private external fun nativeRebuildDirs(libId: Long)
     private external fun nativeBookFileName(bookId: Long): String
+    private external fun nativeBookEhViewer(path: String): ByteArray?
     private external fun nativeCoverPoll(bookId: Long): Array<Any?>?
     private external fun nativeForgetCover(bookId: Long)
     private external fun nativeRetryFailedCovers(): Int
@@ -325,6 +336,7 @@ object NativeBridge {
     private external fun nativeDeleteTag(name: String): Boolean
     private external fun nativeBookPath(bookId: Long): String?
     private external fun nativeBookMeta(bookId: Long): IntArray?
+    private external fun nativeBookFavorite(bookId: Long): Boolean
     private external fun nativeMaterializeBook(bookId: Long): String?
     private external fun nativeSetBookPages(bookId: Long, pages: Int)
     private external fun nativePutCover(bookId: Long, w: Int, h: Int, argb: IntArray): Boolean

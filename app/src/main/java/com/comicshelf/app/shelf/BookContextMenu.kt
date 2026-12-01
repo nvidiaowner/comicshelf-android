@@ -17,6 +17,7 @@ import androidx.compose.material.icons.filled.DoneAll
 import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.FavoriteBorder
 import androidx.compose.material.icons.filled.Image
+import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Label
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
@@ -64,6 +65,7 @@ internal fun BookContextMenu(
     onDismiss: () -> Unit,
     onOpen: () -> Unit,
     onOpenTranslated: () -> Unit,
+    onDetails: () -> Unit,
     onToggleTranslate: (Boolean) -> Unit,
     job: BookTranslateJob.State?,
     translateEnabledOf: suspend () -> Boolean,
@@ -87,6 +89,7 @@ internal fun BookContextMenu(
                 maxLines = 1, overflow = TextOverflow.Ellipsis,
             )
             SheetAction(Icons.AutoMirrored.Filled.MenuBook, "打开阅读", onOpen)
+            SheetAction(Icons.Filled.Info, "漫画详情", onDetails)
             SheetAction(Icons.Filled.Translate, "翻译并打开（本次）", onOpenTranslated)
             SheetAction(
                 if (trOn) Icons.Filled.Translate else Icons.Outlined.Translate,

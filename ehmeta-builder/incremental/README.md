@@ -56,3 +56,19 @@ tags<5 进 watchlist 重访（上限 2 次）。日常增量一轮约 6–10 分
 python3 sync_increment.py --smoke 1     # 1 页列表 + 1 批 gdata, 产物加 .smoke 后缀
 ```
 smoke 只写 `*.smoke` 文件，不碰正式断点与产物——适合换机/换网后的连通性验证。
+
+## 把本地补充记录并入数据包
+
+已有缺失图库的 JSONL 时，直接合并，不必联网抓取。指定独立输出目录，基准库保持不变：
+
+```text
+python3 merge_and_pack.py --base-db /data/ehmeta.db --base-zip /data/ehmeta.db.zip --records /data/local_records.jsonl --output-dir /data/patched --report /data/patched/MERGE_REPORT.txt --source-key local-patch
+```
+
+每行包含 `gid`、`token`、标题及图库信息。`tags` 既支持 gdata 的 `["female:glasses"]` 列表，
+也支持 EMM 导出的 `{"female": ["glasses"], "male": ["glasses"]}` 分类字典。
+同名不同分类的标签保持不同 `rid`；既有标签 ID、中文名和标题别名保留，新增关系同步更新频次。
+缺失的 `posted` 保持空值，不生成日期。
+
+输出 `ehmeta.db` 和可由 App 导入的 `ehmeta.db.zip`。包内版本说明、数据来源和数据库校验值一起更新；
+`--base-zip` 也可使用含 `ehmeta/meta.json` 的 App 数据备份 ZIP 作为说明模板。

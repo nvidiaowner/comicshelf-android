@@ -28,6 +28,9 @@ import androidx.activity.compose.BackHandler
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material.icons.filled.Shuffle
+import androidx.compose.material.icons.filled.ViewList
+import androidx.compose.material.icons.filled.ViewModule
 import androidx.compose.material.icons.automirrored.filled.MenuBook
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Autorenew
@@ -93,11 +96,10 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import android.net.Uri
-import android.provider.DocumentsContract
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.core.animateFloatAsState
@@ -135,6 +137,7 @@ import com.comicshelf.app.core.PdfBookSource
 import com.comicshelf.app.core.PdfMetaService
 import com.comicshelf.app.core.parseImageBundle
 import com.comicshelf.app.reader.BookTranslateJob
+import com.comicshelf.app.util.SystemDocument
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -157,6 +160,9 @@ fun ShelfScreen(
     onOpenAllFilesAccess: () -> Unit,
     onOpenSettings: () -> Unit,
     onOpenBook: (Long, String, Boolean) -> Unit,
+    onBookDetails: (Long, String) -> Unit,
+    onRandomRead: () -> Unit,
+    randomBusy: Boolean,
     // S2：E-Hentai 标签检索入口（未载入数据包时传 null → 入口不渲染，G1"不载入=与现在相同"）
     onOpenEhTags: ((Long?, String?) -> Unit)? = null,
 ) {
@@ -164,6 +170,12 @@ fun ShelfScreen(
     val query by vm.query.collectAsState()
     val scan by vm.scan.collectAsState()
     val items = vm.books.collectAsLazyPagingItems()
+    var listMode by remember { mutableStateOf(CsSettings.bool("shelf_list", true)) }
+    fun toggleLayout() {
+        listMode = !listMode
+        CsSettings.setBool("shelf_list", listMode)
+        CsSettings.save()
+    }
     val gridState = vm.gridState
     val readPatches by vm.readPatches.collectAsState()
     val queryVersion by vm.queryVersion.collectAsState()
@@ -332,6 +344,18 @@ fun ShelfScreen(
                             }
                         }
                         var sortMenu by remember { mutableStateOf(false) }
+                        if (wide) {
+                            IconButton(onClick = ::toggleLayout) {
+                                Icon(if (listMode) Icons.Filled.ViewModule else Icons.Filled.ViewList,
+                                     if (listMode) "切换为封面墙" else "切换为横条列表")
+                            }
+                        }
+                        if (wide && !query.history) {
+                            IconButton(onClick = onRandomRead, enabled = !randomBusy) {
+                                if (randomBusy) CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
+                                else Icon(Icons.Filled.Shuffle, "随机阅读")
+                            }
+                        }
                         IconButton(onClick = { sortMenu = true }) {
                             Icon(Icons.Filled.Sort, "排序")
                         }
@@ -411,6 +435,17 @@ fun ShelfScreen(
                             }
                             DropdownMenu(expanded = overflow,
                                          onDismissRequest = { overflow = false }) {
+                                DropdownMenuItem(
+                                    text = { Text(if (listMode) "切换为封面墙" else "切换为横条列表") },
+                                    onClick = { toggleLayout(); overflow = false },
+                                )
+                                if (!query.history) {
+                                    DropdownMenuItem(
+                                        text = { Text("随机阅读") },
+                                        enabled = !randomBusy,
+                                        onClick = { overflow = false; onRandomRead() },
+                                    )
+                                }
                                 DropdownMenuItem(
                                     text = { Text((if (query.favOnly) "● " else "○ ") + "只看收藏") },
                                     onClick = {
@@ -523,7 +558,7 @@ fun ShelfScreen(
                         }
                     }
                     LazyVerticalGrid(
-                        columns = GridCells.Adaptive(110.dp),
+                        columns = if (listMode) GridCells.Fixed(1) else GridCells.Adaptive(110.dp),
                         state = gridState,
                         modifier = Modifier.fillMaxSize(),
                         contentPadding = PaddingValues(8.dp),
@@ -539,7 +574,9 @@ fun ShelfScreen(
                             }
                             if (cell == null) {
                                 // 占位格（目标窗未到，S-1/S-3）：骨架底色，跳转落点不空白
-                                Box(Modifier.padding(4.dp)) {
+                                if (listMode) {
+                                    Box(Modifier.fillMaxWidth().height(136.dp).background(coverPlaceholder))
+                                } else Box(Modifier.padding(4.dp)) {
                                     Box(
                                         Modifier
                                             .fillMaxWidth()
@@ -550,7 +587,19 @@ fun ShelfScreen(
                                 }
                                 return@items
                             }
-                            CoverCell(
+                            val toggleSelection: () -> Unit = {
+                                selection = if (selection.containsKey(cell.id)) selection - cell.id else selection + (cell.id to cell)
+                            }
+                            if (listMode) BookListRow(
+                                cell = cell,
+                                selected = selection.containsKey(cell.id),
+                                job = trJob.takeIf { it.bookId == cell.id && it.active },
+                                lowFi = lowFi,
+                                onRead = { if (selection.isNotEmpty()) toggleSelection() else onOpenBook(cell.id, cell.title, false) },
+                                onDetails = { if (selection.isNotEmpty()) toggleSelection() else onBookDetails(cell.id, cell.title) },
+                                onLongClick = toggleSelection,
+                                onToggleFav = { vm.toggleFavorite(cell) },
+                            ) else CoverCell(
                                 cell = cell,
                                 selected = selection.containsKey(cell.id),
                                 job = trJob.takeIf { it.bookId == cell.id && it.active },
@@ -609,6 +658,7 @@ fun ShelfScreen(
             onDismiss = { contextBook = null },
             onOpen = { onOpenBook(cell.id, cell.title, false) },
             onOpenTranslated = { onOpenBook(cell.id, cell.title, true) },
+            onDetails = { onBookDetails(cell.id, cell.title) },
             onToggleTranslate = { on ->
                 // backend 模式：启用即启动整本后台翻译队列（从阅读进度处开始）
                 vm.setBookTranslate(cell.id, on, cell.pages, cell.lastPage)
@@ -837,7 +887,7 @@ private fun StorageGate(onOpen: () -> Unit) {
             Text("需要“所有文件”访问权限", style = MaterialTheme.typography.titleLarge)
             Spacer(Modifier.height(8.dp))
             Text(
-                "ComicShelf 需要直接遍历漫画文件夹——百万级书库的扫描性能依赖原生文件系统访问。\n\n" +
+                "${stringResource(com.comicshelf.app.R.string.app_name)} 需要直接遍历漫画文件夹——百万级书库的扫描性能依赖原生文件系统访问。\n\n" +
                     "授予权限后应用不会修改或删除你的任何文件。",
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -897,9 +947,12 @@ internal fun CoverCell(
     onClick: () -> Unit,
     onLongClick: () -> Unit,
     onToggleFav: () -> Unit,
+    modifier: Modifier = Modifier,
+    showTitle: Boolean = true,
+    coverDescription: String = cell.title,
 ) {
     Column(
-        Modifier
+        modifier
             .clip(RoundedCornerShape(8.dp))
             .background(
                 if (selected) MaterialTheme.colorScheme.primary.copy(alpha = 0.25f)
@@ -919,7 +972,7 @@ internal fun CoverCell(
             if (slot.bmp != null) {
                 Image(
                     bitmap = slot.bmp!!.asImageBitmap(),
-                    contentDescription = cell.title,
+                    contentDescription = coverDescription,
                     contentScale = ContentScale.Crop,
                     modifier = Modifier.fillMaxSize(),
                 )
@@ -995,7 +1048,7 @@ internal fun CoverCell(
                 }
             }
         }
-        Text(
+        if (showTitle) Text(
             cell.title,
             maxLines = 2,
             overflow = TextOverflow.Ellipsis,
@@ -1170,27 +1223,6 @@ private fun AddLibraryDialog(
     )
 }
 
-/**
- * SAF 目录树 URI → 本机真实绝对路径（L1/L2）。
- * DocumentsContract.getTreeDocumentId 形如 "primary:Comics/x"（内置存储）或
- * "1A2B-3C4D:Comics/x"（SD/OTG 卷）→ 映射 /storage/emulated/0/… 与 /storage/<卷>/…。
- * 无法映射的位置（云盘 provider、"home:" 等）返回 null——调用方提示并保留手输通道。
- */
-private fun treeUriToPath(uri: Uri): String? {
-    val docId = runCatching { DocumentsContract.getTreeDocumentId(uri) }.getOrNull() ?: return null
-    val idx = docId.indexOf(':')
-    if (idx <= 0) return null
-    val vol = docId.substring(0, idx)
-    val sub = docId.substring(idx + 1).trim('/')
-    // 卷 ID：primary（内置）或 4-4 十六进制（SD/OTG，如 0000-0000 形）；其余视为不可映射
-    val base = when {
-        vol == "primary" -> "/storage/emulated/0"
-        vol.matches(Regex("^[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}$")) -> "/storage/$vol"
-        else -> return null
-    }
-    return if (sub.isEmpty()) base else "$base/$sub"
-}
-
 @Composable
 private fun LocalLibraryForm(libs: List<LibraryRow>, onConfirm: (String, Int) -> Unit) {
     var path by remember { mutableStateOf("/storage/emulated/0/Comics") }
@@ -1203,7 +1235,7 @@ private fun LocalLibraryForm(libs: List<LibraryRow>, onConfirm: (String, Int) ->
     // L1：系统文件夹选择器（SAF）。只取"真实路径"交给现有扫描管道，native 零改动。
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
         if (uri == null) return@rememberLauncherForActivityResult   // 用户取消
-        val resolved = treeUriToPath(uri)
+        val resolved = SystemDocument.localDirectory(uri)
         if (resolved == null) {
             err = "该位置无法映射为本机目录（可能是云盘/特殊位置），请手输路径"
         } else {
@@ -1284,8 +1316,8 @@ private fun SmbLibraryForm(vm: ShelfViewModel, onAdded: () -> Unit) {
 
     Column {
         Text(
-            "直接粘贴 NAS 地址也行：smb://192.168.1.10/share/dir 、 " +
-                "192.168.1.10/share/dir 或 Windows 形式 \\\\192.168.1.10\\share\\dir —— " +
+            "直接粘贴 NAS 地址也行：smb://nas.example/share/dir 、 " +
+                "nas.example/share/dir 或 Windows 形式 \\\\nas.example\\share\\dir —— " +
                 "会自动拆成下面三格（主机 / 共享名 / 子目录）。\n" +
                 "不确定共享名就点“列出共享”，不确定目录就点“浏览…”。密码只保存在本机应用私有目录。",
             style = MaterialTheme.typography.bodySmall,
@@ -1305,7 +1337,7 @@ private fun SmbLibraryForm(vm: ShelfViewModel, onAdded: () -> Unit) {
         )
         Spacer(Modifier.height(6.dp))
         OutlinedTextField(host, { host = it }, Modifier.fillMaxWidth(), singleLine = true,
-                          label = { Text("主机 host[:端口]（如 192.168.1.10）") })
+                          label = { Text("主机 host[:端口]（如 nas.example）") })
         Spacer(Modifier.height(6.dp))
         Row(verticalAlignment = Alignment.CenterVertically) {
             OutlinedTextField(share, { share = it }, Modifier.weight(1f), singleLine = true,

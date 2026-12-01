@@ -1,4 +1,5 @@
 import org.jetbrains.kotlin.gradle.dsl.JvmTarget
+import groovy.json.JsonSlurper
 
 plugins {
     id("com.android.application")
@@ -58,6 +59,19 @@ android {
             initWith(getByName("release"))
             isDebuggable = true
         }
+        create("sgoucomic") {
+            initWith(getByName("release"))
+            applicationIdSuffix = ".sgoucomic"
+            providers.gradleProperty("sgoucomicSigningConfig").orNull?.let { path ->
+                val config = JsonSlurper().parse(file(path)) as Map<*, *>
+                signingConfig = signingConfigs.create("sgoucomicLocal") {
+                    storeFile = file(config["keystore"] as String)
+                    storePassword = config["storePass"] as String
+                    keyAlias = config["alias"] as String
+                    keyPassword = config["keyPass"] as String
+                }
+            }
+        }
     }
 
     externalNativeBuild {
@@ -103,6 +117,15 @@ android {
         getByName("ehdev") {
             java.srcDir("src/ehdebug/java")
             manifest.srcFile("src/ehdebug/AndroidManifest.xml")
+        }
+    }
+}
+
+androidComponents {
+    onVariants(selector().withBuildType("sgoucomic")) { variant ->
+        variant.outputs.forEach { output ->
+            output.versionCode.set(35)
+            output.versionName.set("0.5.19-details-random")
         }
     }
 }

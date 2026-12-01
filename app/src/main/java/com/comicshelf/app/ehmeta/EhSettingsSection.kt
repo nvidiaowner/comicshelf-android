@@ -1,5 +1,7 @@
 package com.comicshelf.app.ehmeta
 
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -26,6 +28,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import com.comicshelf.app.core.CsSettings
+import com.comicshelf.app.util.SystemDocument
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -51,6 +54,22 @@ fun EhSettingsSection() {
     var note by remember { mutableStateOf("") }
     var confirmUninstall by remember { mutableStateOf(false) }
     var pkgDesc by remember { mutableStateOf("") }
+    val zipPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        note = if (EhEngine.startImport(selected = uri) { message ->
+            scope.launch { note = message }
+        }) "导入已开始（后台）" else "已有任务在运行"
+    }
+    val folderPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        val path = SystemDocument.localDirectory(uri)
+        if (path != null) {
+            customDir = path
+            note = "已选择目录，点「保存目录」应用"
+        } else {
+            note = "请选择本机存储中的文件夹，或直接选择 ZIP 文件"
+        }
+    }
 
     fun refresh() {
         scope.launch {
@@ -67,7 +86,7 @@ fun EhSettingsSection() {
     }
     LaunchedEffect(phase) { refresh() }
     LaunchedEffect(Unit) { refresh() }   // 进入设置页即刷新（用户可能刚放置/删除数据包，phase 不变）
-    // v2 升级（幂等）：索引版本过期 → 后台重建 keys + 全量重匹（P-M9 挂点；未导入/最新时零动作）
+    // 后台补齐索引/匹配策略升级；已最新时不重算。
     LaunchedEffect(Unit) { EhEngine.ensureUpToDate { note = it } }
 
     val busy = phase is EhPhase.Importing || phase is EhPhase.Matching
@@ -76,7 +95,8 @@ fun EhSettingsSection() {
         Text(
             "把 E-Hentai 元数据包（ehmeta.db.zip）放到下列任一位置后点「导入」：\n" +
                 "· 本应用外部目录/ehmeta/\n· /sdcard/ComicShelfModels/ehmeta/\n· 自定义目录（见下）\n" +
-                "导入为一次性操作（约 2-3 分钟，后台可取消）；数据包完全可选，不载入时应用与现在完全相同。",
+                "导入为一次性操作（约 2-3 分钟，后台可取消）。载入后，所有书库默认按归档内 .ehviewer 的 GID 匹配，" +
+                "没有时依次使用文件名 GID、名称匹配。",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
@@ -93,7 +113,8 @@ fun EhSettingsSection() {
         Text(statusText, style = MaterialTheme.typography.bodyMedium)
         stats?.let { s ->
             Text(
-                "已匹配 ${"%,d".format(s[1])} 本 · 未命中记录 ${"%,d".format(s[0] - s[1])} 条",
+                "当前书库 ${"%,d".format(s[0])} 本 · 已识别 GID ${"%,d".format(s[1])} 本 · 未识别 ${"%,d".format(s[0] - s[1])} 本\n" +
+                    "缺少元数据 ${"%,d".format(s[2])} 本",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -120,13 +141,17 @@ fun EhSettingsSection() {
 
         Spacer(Modifier.height(6.dp))
         Text(
-            if (pkgDesc.isNotEmpty()) "数据包：$pkgDesc" else "未找到数据包（请按上方路径放置）",
+            if (pkgDesc.isNotEmpty()) "数据包：$pkgDesc" else "未找到数据包，可直接选择 ZIP 文件",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
 
         // ---- 操作 ----
         Spacer(Modifier.height(8.dp))
+        OutlinedButton(enabled = !busy, onClick = {
+            runCatching { zipPicker.launch(arrayOf("application/zip", "application/octet-stream")) }
+                .onFailure { note = "无法打开系统文件选择器" }
+        }) { Text("选择 ZIP 文件并导入") }
         Row(verticalAlignment = Alignment.CenterVertically) {
             Button(
                 // 始终可点：包缺失时由引擎给出可读提示（避免"刚放好包但按钮仍灰"的陈旧状态）
@@ -158,6 +183,9 @@ fun EhSettingsSection() {
             modifier = Modifier.fillMaxWidth(),
         )
         Spacer(Modifier.height(6.dp))
+        OutlinedButton(enabled = !busy, onClick = {
+            runCatching { folderPicker.launch(null) }.onFailure { note = "无法打开系统文件选择器" }
+        }) { Text("选择数据包文件夹") }
         OutlinedButton(onClick = {
             CsSettings.set("eh_data_dir", customDir.trim())
             CsSettings.save()

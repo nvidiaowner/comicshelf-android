@@ -30,11 +30,10 @@ object EhMetaManager {
     const val KEYS_NAME = "keys.bin"
     private const val STATE_NAME = "import.state"
 
-    // v2 算法版本（EHENTAI_MATCH_V2_PLAN P-M8）：
-    //  1 = v1 引擎（canon 只剥空白、无骨架/改投）；2 = 骨架等价 + livepref + twopass 双守卫。
-    //  keys.version 文件与 match.db user_version 同源比对；不符 → ensureUpToDate 重建+重匹。
+    // 文件名直配只改变匹配策略，不改变 keys.bin 内容；分别记录版本，避免重新构建大索引。
     const val KEYS_VERSION_NAME = "keys.version"
-    const val MATCH_ALGO_VERSION = 3   // v3：EH 档 gid 直配（存量 match.db 需 force 重算）
+    private const val KEYS_ALGO_VERSION = 3
+    const val MATCH_ALGO_VERSION = 5   // .ehviewer GID 优先，再文件名，再名称；旧结果需重算。
 
     // ---------------------------------------------------------------- 目录
 
@@ -217,14 +216,23 @@ object EhMetaManager {
     fun keysStale(): Boolean {
         if (!File(ehDir(), KEYS_NAME).isFile) return false
         val f = keysVersionFile()
-        return !f.isFile || runCatching { f.readText().trim() }.getOrDefault("") != MATCH_ALGO_VERSION.toString()
+        return !f.isFile || runCatching { f.readText().trim() }.getOrDefault("") != KEYS_ALGO_VERSION.toString()
+    }
+
+    fun matchesStale(): Boolean {
+        if (!File(ehDir(), KEYS_NAME).isFile) return false
+        val match = File(ehDir(), "match.db")
+        if (!match.isFile) return true
+        return android.database.sqlite.SQLiteDatabase.openDatabase(
+            match.path, null, android.database.sqlite.SQLiteDatabase.OPEN_READONLY,
+        ).use { it.version != MATCH_ALGO_VERSION }
     }
 
     private fun writeKeysVersion() {
         runCatching {
             val f = keysVersionFile()
             val tmp = File(f.parentFile, f.name + ".tmp")
-            tmp.writeText(MATCH_ALGO_VERSION.toString())
+            tmp.writeText(KEYS_ALGO_VERSION.toString())
             if (!tmp.renameTo(f)) { tmp.copyTo(f, overwrite = true); tmp.delete() }
         }
     }
@@ -293,7 +301,7 @@ object EhMetaManager {
         expungedBits = null
     }
 
-    /** 匹配统计（读 match.db）：[匹配行数, gid 去重数]；无 match.db 返回 null */
+    /** 当前书库：[书本数, 已识别 GID 的书本数, 已识别但元数据库缺条目的书本数]。不计旧路径。 */
     fun matchStats(): LongArray? {
         val f = File(ehDir(), "match.db")
         if (!f.isFile) return null
@@ -301,11 +309,14 @@ object EhMetaManager {
             android.database.sqlite.SQLiteDatabase
                 .openDatabase(f.path, null, android.database.sqlite.SQLiteDatabase.OPEN_READONLY)
                 .use { db ->
-                    val rows = android.database.DatabaseUtils.longForQuery(db,
-                        "SELECT COUNT(*) FROM matches", null)
-                    val matched = android.database.DatabaseUtils.longForQuery(db,
-                        "SELECT COUNT(*) FROM matches WHERE gid IS NOT NULL", null)
-                    longArrayOf(rows, matched)
+                    db.execSQL("ATTACH DATABASE ? AS shelf", arrayOf(File(AppContextHolder.app.filesDir, "data/library.db").path))
+                    db.execSQL("ATTACH DATABASE ? AS metadata", arrayOf(File(ehDir(), DB_NAME).path))
+                    db.rawQuery("SELECT COUNT(*), SUM(m.gid IS NOT NULL), " +
+                        "SUM(m.gid IS NOT NULL AND g.gid IS NULL) FROM shelf.books b " +
+                        "LEFT JOIN matches m ON m.path=b.path LEFT JOIN metadata.gallery g ON g.gid=m.gid", null).use { c ->
+                        c.moveToFirst()
+                        longArrayOf(c.getLong(0), c.getLong(1), c.getLong(2))
+                    }
                 }
         }.getOrNull()
     }

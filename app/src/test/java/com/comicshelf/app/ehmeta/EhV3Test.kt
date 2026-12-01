@@ -59,7 +59,22 @@ class EhV3Test {
         assertTrue("禁用字符变体", keys.contains("reゼロ"))
     }
 
-    // ---------------------------------------------------------------- gidFromName（EH 档直取）
+    // ---------------------------------------------------------------- 文件名 GID 优先（不依赖目录类型）
+
+    @Test
+    fun filenameGidBeatsMissingOrWrongTitleMatch() {
+        for (gid in listOf(900000001, 900000002, 900000003)) {
+            assertEquals(gid, EhV3.matchFile("$gid.cbz", "别名", null, { error("文件名 GID 不应进入名称匹配") }))
+        }
+        assertEquals(900000002, EhV3.matchFile("900000002-漫画.zip", "旧名称", null, { 900000005 }))
+    }
+
+    @Test
+    fun archiveIdentityWinsEvenAfterRenameOrWithMissingMetadata() {
+        assertEquals(900000001, EhV3.matchFile("900000002.cbz", "旧名称", 900000001, { error("归档 GID 不应进入名称匹配") }))
+        assertEquals(900000003, EhV3.matchFile("已改名.cbz", "已改名", 900000003, { -1 }))
+        assertEquals(900000005, EhV3.matchFile("普通漫画.cbz", "普通漫画标题", null, { 900000005 }))
+    }
 
     @Test
     fun gidFromNameForms() {
@@ -131,8 +146,8 @@ class EhV3Test {
     @Test
     fun matchEmojiNoiseSegment() {
         // 与参考语义对齐后的行为：emoji 噪声段可丢 → 退化候选不因计长差异而改变
-        val probe = indexOf(mapOf("[GSUS] comic 4P 🥵🍆🍆🍆💢 [Chinese]" to 483058))
-        assertEquals(483058, EhV3.match("[GSUS] comic 4P 🥵🍆🍆🍆💢 [Chinese].zip", probe))
+        val probe = indexOf(mapOf("[QA Team] Sample Comic 📚✨🔷🟢❗ [Chinese]" to 900000006))
+        assertEquals(900000006, EhV3.match("[QA Team] Sample Comic 📚✨🔷🟢❗ [Chinese].zip", probe))
     }
 
     @Test

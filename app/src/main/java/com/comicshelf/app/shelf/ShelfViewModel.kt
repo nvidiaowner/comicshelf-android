@@ -17,10 +17,15 @@ import com.comicshelf.app.reader.BookTranslateJob
 import com.comicshelf.app.core.Json
 import com.comicshelf.app.core.LibraryRow
 import com.comicshelf.app.core.NativeBridge
+import com.comicshelf.app.core.PageDispatcher
 import com.comicshelf.app.core.PdfBookSource
 import com.comicshelf.app.core.PdfMetaService
 import com.comicshelf.app.core.SmbCreds
 import com.comicshelf.app.core.parsePageBundle
+import com.comicshelf.app.ehmeta.EhDisplayTitle
+import com.comicshelf.app.ehmeta.EhEngine
+import com.comicshelf.app.ehmeta.EhShelfTitles
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -104,7 +109,16 @@ class ShelfPagingSource(private val q: ShelfQuery) : PagingSource<Long, BookCell
                 val itemsBefore = offset.coerceIn(0L, Int.MAX_VALUE.toLong()).toInt()
                 val itemsAfter = (total - offset - rows.size)
                     .coerceIn(0L, Int.MAX_VALUE.toLong()).toInt()
-                LoadResult.Page(rows, prev, next, itemsBefore, itemsAfter)
+                val displayRows = if (rows.isEmpty()) rows else withContext(PageDispatcher) {
+                    val titles = EhShelfTitles.lookup(rows.associate { it.id to it.title })
+                    rows.map { cell ->
+                        val title = EhDisplayTitle.resolve(cell.title, titles[cell.id])
+                        if (title == cell.title) cell else cell.copy(title = title)
+                    }
+                }
+                LoadResult.Page(displayRows, prev, next, itemsBefore, itemsAfter)
+            } catch (e: CancellationException) {
+                throw e
             } catch (t: Throwable) {
                 android.util.Log.e("ShelfPaging", "load failed", t)
                 LoadResult.Error(t)
@@ -128,7 +142,7 @@ class ShelfViewModel : ViewModel() {
     // badge changes). The old flow ignored it, so newly scanned books and page
     // counts only appeared after switching libraries or restarting.
     val books: Flow<PagingData<BookCell>> =
-        combine(query, queryVersion) { q, _ -> q }.flatMapLatest { q ->
+        combine(query, queryVersion, EhEngine.titleVersion) { q, _, _ -> q }.flatMapLatest { q ->
             Pager(PagingConfig(
                 pageSize = 120,
                 initialLoadSize = 240,
@@ -150,6 +164,16 @@ class ShelfViewModel : ViewModel() {
     private val _notice = MutableStateFlow<String?>(null)
     val notice: StateFlow<String?> = _notice.asStateFlow()
     fun consumeNotice() { _notice.value = null }
+
+    suspend fun randomBook(scope: ShelfQuery, excludeId: Long): Pair<Long, String>? {
+        val book = withContext(CoreDispatcher) {
+            val id = NativeBridge.randomBookId(scope.libId, scope.search, scope.dirRel, scope.recursive,
+                                               scope.favOnly, scope.readState, excludeId)
+            if (id == 0L) null else id to NativeBridge.bookFileName(id)
+        } ?: return null
+        val titles = withContext(PageDispatcher) { EhShelfTitles.lookup(mapOf(book.first to book.second)) }
+        return book.first to EhDisplayTitle.resolve(book.second, titles[book.first])
+    }
 
     /** L3：最近一次「添加书库」的库 id——首扫完成时用于判断是否 0 本（跨线程读写）。 */
     @Volatile private var firstScanLibId = 0L
@@ -424,6 +448,7 @@ class ShelfViewModel : ViewModel() {
                             if (lastSerial >= 0) {
                                 refreshLibraries()
                                 queryVersion.value++
+                                if (row.added + row.updated > 0) EhEngine.ensureUpToDate()
                             }
                             lastSerial = serial
                             // L3：刚添加的库首扫 0 本（空目录/无图片）→ 一次性提示。
@@ -455,8 +480,10 @@ class ShelfViewModel : ViewModel() {
     }
 
     // ---- book commands -----------------------------------------------------
-    fun toggleFavorite(b: BookCell) = viewModelScope.launch(CoreDispatcher) {
-        NativeBridge.setFavorite(b.id, !b.favorite)
+    fun toggleFavorite(b: BookCell) = setFavorite(b.id, !b.favorite)
+
+    fun setFavorite(bookId: Long, favorite: Boolean) = viewModelScope.launch(CoreDispatcher) {
+        NativeBridge.setFavorite(bookId, favorite)
         queryVersion.value++
     }
 

@@ -13,6 +13,7 @@
 #include <cstdlib>
 #include <fstream>
 #include <mutex>
+#include <optional>
 
 #ifdef _WIN32
 #include <windows.h>
@@ -72,6 +73,10 @@ public:
                 std::string name = hdr.FileName;
 #endif
                 std::string ext = paths::lower_ext(paths::from_utf8(name));
+                if (name.substr(name.find_last_of("/\\") + 1) == ".ehviewer") {
+                    metadata_ = ArchiveEntry{name,
+                        (uint64_t)hdr.UnpSize | ((uint64_t)hdr.UnpSizeHigh << 32), order};
+                }
                 if (paths::is_image_ext(ext)) {
                     ArchiveEntry e;
                     e.name = name;
@@ -101,6 +106,16 @@ public:
     bool read(size_t i, std::vector<uint8_t>& out) override {
         std::lock_guard<std::mutex> lk(mtx_);
         if (i >= entries_.size()) return false;
+        return read_entry(entries_[i], out);
+    }
+
+    bool read_named(const std::string& name, std::vector<uint8_t>& out) override {
+        std::lock_guard<std::mutex> lk(mtx_);
+        return name == ".ehviewer" && metadata_ && read_entry(*metadata_, out);
+    }
+
+private:
+    bool read_entry(const ArchiveEntry& entry, std::vector<uint8_t>& out) {
         ensure_temp_dir();
         if (temp_dir_.empty()) return false;
 
@@ -117,7 +132,7 @@ public:
             return false;
         }
 
-        const uint64_t target = entries_[i].uindex;
+        const uint64_t target = entry.uindex;
         // Destination DIRECTORY only (no DestName). If a bare DestName is passed,
         // UnRAR uses it as the ENTIRE destination path (see extract.cpp: it sets
         // DestFileName = DllDestName without joining ExtrPath) and writes the file
@@ -173,7 +188,7 @@ public:
 
         std::filesystem::remove_all(temp_dir_, ec);
         if (!ok)
-            log_warn("rar: failed to read entry " + std::to_string(i) + " (unrar code " +
+            log_warn("rar: failed to read entry " + std::to_string(target) + " (unrar code " +
                      std::to_string(extract_code) + ")");
         return ok;
     }
@@ -203,7 +218,8 @@ private:
         else
             base = std::filesystem::temp_directory_path(ec);
         if (ec) return;
-        auto dir = base / ("comicshelf_rar_" + std::to_string(paths::fnv1a64(paths::path_to_utf8(path_))));
+        // A background metadata reader and foreground page reader may open the same book.
+        auto dir = base / ("comicshelf_rar_" + std::to_string(reinterpret_cast<uintptr_t>(this)));
         std::filesystem::create_directories(dir, ec);
         if (!ec) temp_dir_ = dir;
     }
@@ -216,6 +232,7 @@ private:
 #endif
     std::filesystem::path temp_dir_;
     std::vector<ArchiveEntry> entries_;
+    std::optional<ArchiveEntry> metadata_;
     std::mutex mtx_;
 };
 

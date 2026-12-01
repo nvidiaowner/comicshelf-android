@@ -86,9 +86,14 @@ fun EhTagScreen(
     shelfVm: ShelfViewModel,
     onBack: () -> Unit,
     onOpenBook: (Long, String, Boolean) -> Unit,
+    onBookDetails: (Long, String) -> Unit,
 ) {
     val ui by vm.ui.collectAsState()
+    val phase by EhEngine.phase.collectAsState()
+    val titleVersion by EhEngine.titleVersion.collectAsState()
+    val matching = phase as? EhPhase.Matching
     LaunchedEffect(Unit) { vm.activate() }
+    LaunchedEffect(titleVersion) { vm.refreshAfterMatch() }
 
     // v0.5.2 长按菜单（书库同源面板；全量动作）——docs/EH_TAG_LONGPRESS_PLAN.md
     var contextBook by remember { mutableStateOf<BookCell?>(null) }
@@ -136,6 +141,8 @@ fun EhTagScreen(
                             when {
                                 !ui.dataReady -> "未载入数据包"
                                 ui.selected.isEmpty() -> "选择标签开始检索"
+                                matching != null && ui.rows.isEmpty() -> "正在更新书库匹配"
+                                ui.computing -> "正在查找漫画"
                                 else -> "本地命中 ${ui.resultTotal} 本"
                             },
                             style = MaterialTheme.typography.bodySmall,
@@ -172,7 +179,7 @@ fun EhTagScreen(
                         InputChip(
                             selected = true,
                             onClick = { vm.toggleTag(t) },
-                            label = { Text(t.nameZh ?: t.name, maxLines = 1) },
+                            label = { Text(ehTagLabel(t.ns, t.name, t.nameZh), maxLines = 1) },
                             trailingIcon = { Icon(Icons.Filled.Close, "移除") },
                         )
                     }
@@ -192,7 +199,7 @@ fun EhTagScreen(
                            onLongPressTag = onLongPressTag)
             } else {
                 ResultsArea(
-                    vm, ui, onOpenBook = onOpenBook,
+                    vm, ui, matching, onOpenBook = onOpenBook,
                     onLongPress = { contextBook = it },
                     onToggleFav = {
                         shelfVm.toggleFavorite(it)
@@ -211,6 +218,7 @@ fun EhTagScreen(
             onDismiss = { contextBook = null },
             onOpen = { onOpenBook(cell.id, cell.title, false) },
             onOpenTranslated = { onOpenBook(cell.id, cell.title, true) },
+            onDetails = { onBookDetails(cell.id, cell.title) },
             onToggleTranslate = { on ->
                 shelfVm.setBookTranslate(cell.id, on, cell.pages, cell.lastPage)
                 contextBook = null
@@ -291,7 +299,7 @@ private fun PickerArea(
                 FilterChip(
                     selected = ui.picker.ns == ns,
                     onClick = { vm.setPickerNs(ns) },
-                    label = { Text("${ehNsLabel(ns)} $n") },
+                    label = { Text("${ehNsLabel(ns)} · $ns $n") },
                 )
             }
         }
@@ -299,7 +307,7 @@ private fun PickerArea(
             value = ui.picker.query,
             onValueChange = { vm.setPickerQuery(it) },
             singleLine = true,
-            placeholder = { Text("搜索标签（原名/中文）…") },
+            placeholder = { Text(if (ui.picker.ns == null) "搜索全部标签（原名/中文）…" else "搜索当前分类（原名/中文）…") },
             leadingIcon = { Icon(Icons.Filled.Search, null) },
             modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
         )
@@ -362,12 +370,13 @@ private fun TagRow(
         verticalAlignment = Alignment.CenterVertically,
     ) {
         FilterChip(
+            modifier = Modifier.weight(1f, fill = false),
             selected = selected,
             onClick = { if (longFired) longFired = false else onClick() },
             interactionSource = interaction,
             label = {
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(t.nameZh ?: t.name, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text(ehTagLabel(t.ns, t.name, t.nameZh), maxLines = 1, overflow = TextOverflow.Ellipsis)
                     if (t.nameZh != null) {
                         Spacer(Modifier.width(6.dp))
                         Text(
@@ -396,12 +405,21 @@ private fun formatCnt(c: Long): String =
 private fun ResultsArea(
     vm: EhTagViewModel,
     ui: EhTagViewModel.UiState,
+    matching: EhPhase.Matching?,
     onOpenBook: (Long, String, Boolean) -> Unit,
     onLongPress: (BookCell) -> Unit,
     onToggleFav: (BookCell) -> Unit,
     modifier: Modifier = Modifier.fillMaxSize(),
 ) {
     when {
+        matching != null && ui.rows.isEmpty() -> Box(modifier, contentAlignment = Alignment.Center) {
+            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                CircularProgressIndicator(Modifier.width(28.dp))
+                Spacer(Modifier.height(8.dp))
+                Text("正在更新书库匹配 · ${matching.done}/${matching.total}",
+                    color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+        }
         ui.computing -> Box(modifier, contentAlignment = Alignment.Center) {
             Column(horizontalAlignment = Alignment.CenterHorizontally) {
                 CircularProgressIndicator(Modifier.width(28.dp))
@@ -541,7 +559,7 @@ fun EhBookTagsPanel(
                             ) {
                                 TextButton(onClick = { onPickTag(row.entry) }) {
                                     Text(
-                                        row.entry.nameZh ?: row.entry.name,
+                                        ehTagLabel(row.entry.ns, row.entry.name, row.entry.nameZh),
                                         maxLines = 1, overflow = TextOverflow.Ellipsis,
                                     )
                                     if (row.entry.nameZh != null) {

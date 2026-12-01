@@ -63,15 +63,24 @@ std::string lower_ext_str(const std::string& name) {
 
 class FolderArchive : public IArchive {
 public:
-    FolderArchive(std::shared_ptr<vfs::Vfs> vfs, std::vector<ArchiveEntry> e,
+    FolderArchive(std::shared_ptr<vfs::Vfs> vfs, std::string root, std::vector<ArchiveEntry> e,
                   std::vector<std::string> rels)
-        : vfs_(std::move(vfs)), entries_(std::move(e)), rels_(std::move(rels)) {}
+        : vfs_(std::move(vfs)), root_(std::move(root)), entries_(std::move(e)), rels_(std::move(rels)) {}
 
     const std::vector<ArchiveEntry>& entries() const override { return entries_; }
 
+    bool read_named(const std::string& name, std::vector<uint8_t>& out) override {
+        return read_file(join_rel(root_, name), out);
+    }
+
     bool read(size_t i, std::vector<uint8_t>& out) override {
         if (i >= rels_.size()) return false;
-        auto f = vfs_->open(rels_[i]);
+        return read_file(rels_[i], out);
+    }
+
+private:
+    bool read_file(const std::string& path, std::vector<uint8_t>& out) {
+        auto f = vfs_->open(path);
         if (!f) return false;
         out.resize((size_t)f->size());
         size_t got = 0;
@@ -83,8 +92,8 @@ public:
         return true;
     }
 
-private:
     std::shared_ptr<vfs::Vfs> vfs_;
+    std::string root_;
     std::vector<ArchiveEntry> entries_;
     std::vector<std::string> rels_;
 };
@@ -137,7 +146,7 @@ std::unique_ptr<IArchive> make_folder_archive_impl(const std::shared_ptr<vfs::Vf
         se.push_back(std::move(e));
         sr.push_back(rels[k]);
     }
-    return std::make_unique<FolderArchive>(vfs, std::move(se), std::move(sr));
+    return std::make_unique<FolderArchive>(vfs, root_rel, std::move(se), std::move(sr));
 }
 
 // ---- SMB 上的 RAR：整档落缓存后再本地打开 ----------------------------------

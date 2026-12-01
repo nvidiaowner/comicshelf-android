@@ -118,8 +118,12 @@ if(EXISTS "${TP}/libavif/CMakeLists.txt" AND EXISTS "${TP}/aom/CMakeLists.txt")
     set(FETCHCONTENT_SOURCE_DIR_LIBAOM "${TP}/aom" CACHE PATH "" FORCE)
     set(FETCHCONTENT_SOURCE_DIR_AOM    "${TP}/aom" CACHE PATH "" FORCE)
 
-    # aom: decoder only. On arm64 the intrinsics (NEON) need no external
-    # assembler, so let CMake detect the cpu and enable NEON paths.
+    # aom: decoder only. Its ARM configure step needs an assembler even
+    # for the arm64 NEON paths. Use the NDK's integrated assembler on Windows.
+    if(ANDROID AND CMAKE_HOST_WIN32 AND NOT CMAKE_ASM_COMPILER)
+        set(CMAKE_ASM_COMPILER "${CMAKE_C_COMPILER}")
+        set(CMAKE_ASM_COMPILER_TARGET "${CMAKE_C_COMPILER_TARGET}")
+    endif()
     set(CONFIG_AV1_DECODER 1 CACHE STRING "" FORCE)
     set(CONFIG_AV1_ENCODER 0 CACHE STRING "" FORCE)
     set(ENABLE_TESTS       0 CACHE STRING "" FORCE)

@@ -14,16 +14,20 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.pager.HorizontalPager
@@ -55,6 +59,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -109,7 +114,14 @@ import kotlinx.coroutines.flow.map
  *  * translated overlay swaps in when the engine reports READY.
  */
 @Composable
-fun ReaderScreen(vm: ReaderViewModel, onBack: () -> Unit) {
+internal fun ReaderScreen(
+    vm: ReaderViewModel,
+    onBack: () -> Unit,
+    fullscreenReading: Boolean,
+    onFullscreenReadingChanged: (Boolean) -> Unit,
+    onRandomNext: (() -> Unit)?,
+    randomBusy: Boolean,
+) {
     var showTrEnable by remember { mutableStateOf(false) }
     var showTrMenu by remember { mutableStateOf(false) }
     val open by vm.open.collectAsState()
@@ -204,6 +216,8 @@ fun ReaderScreen(vm: ReaderViewModel, onBack: () -> Unit) {
             if (open.pageCount > 0) {
                 ReaderBottomBar(open, vm,
                                 onGoto = { vm.goto(it) },
+                                onRandomNext = onRandomNext,
+                                randomBusy = randomBusy,
                                 modifier = Modifier.align(Alignment.BottomCenter))
             }
         }
@@ -242,7 +256,12 @@ fun ReaderScreen(vm: ReaderViewModel, onBack: () -> Unit) {
                         onDismiss = { showBookmarks = false })
     }
     if (showSettings) {
-        ReaderSettingsDialog(vm, onDismiss = { showSettings = false })
+        ReaderSettingsDialog(
+            vm,
+            fullscreenReading = fullscreenReading,
+            onFullscreenReadingChanged = onFullscreenReadingChanged,
+            onDismiss = { showSettings = false },
+        )
     }
 }
 
@@ -651,7 +670,8 @@ private fun ReaderTopBar(
         modifier = modifier.fillMaxWidth(),
     ) {
         Row(
-            Modifier.statusBarsPadding().padding(horizontal = 4.dp, vertical = 2.dp),
+            Modifier.windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal))
+                .padding(horizontal = 4.dp, vertical = 2.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             IconButton(onClick = onBack) {
@@ -688,12 +708,19 @@ private fun ReaderTopBar(
 
 @Composable
 private fun ReaderBottomBar(open: ReaderOpenState, vm: ReaderViewModel, onGoto: (Int) -> Unit,
+                            onRandomNext: (() -> Unit)?, randomBusy: Boolean,
                             modifier: Modifier = Modifier) {
     Surface(
         color = Color.Black.copy(alpha = 0.65f),
         modifier = modifier.fillMaxWidth(),
     ) {
-        Column(Modifier.navigationBarsPadding().padding(horizontal = 12.dp, vertical = 4.dp)) {
+        Column(Modifier.windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Bottom + WindowInsetsSides.Horizontal))
+            .padding(horizontal = 12.dp, vertical = 4.dp)) {
+            if (onRandomNext != null) {
+                TextButton(onClick = onRandomNext, enabled = !randomBusy, modifier = Modifier.align(Alignment.End)) {
+                    Text(if (randomBusy) "正在抽取…" else "随机下一本")
+                }
+            }
             if (open.pageCount > 1) {
                 Slider(
                     value = open.page.toFloat(),
@@ -721,7 +748,12 @@ private fun retranslateGuarded(vm: ReaderViewModel, ctx: Context) {
 }
 
 @Composable
-private fun ReaderSettingsDialog(vm: ReaderViewModel, onDismiss: () -> Unit) {
+private fun ReaderSettingsDialog(
+    vm: ReaderViewModel,
+    fullscreenReading: Boolean,
+    onFullscreenReadingChanged: (Boolean) -> Unit,
+    onDismiss: () -> Unit,
+) {
     val prefs by vm.prefs.collectAsState()
     val ctx = LocalContext.current
     AlertDialog(
@@ -732,6 +764,10 @@ private fun ReaderSettingsDialog(vm: ReaderViewModel, onDismiss: () -> Unit) {
             val scroll = rememberScrollState()
             Box {
                 Column(Modifier.verticalScroll(scroll)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("全屏阅读", Modifier.width(88.dp))
+                    Switch(checked = fullscreenReading, onCheckedChange = onFullscreenReadingChanged)
+                }
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text("适配", Modifier.width(64.dp))
                     listOf(0 to "整页", 1 to "宽度", 2 to "高度", 3 to "原始").forEach { (k, label) ->

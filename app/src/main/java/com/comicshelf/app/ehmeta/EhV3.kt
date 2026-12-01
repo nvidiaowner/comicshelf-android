@@ -276,11 +276,18 @@ object EhV3 {
 
     // ---------------------------------------------------------------- 查询侧匹配（bench matchBook 移植）
 
-    // ---------------------------------------------------------------- gid 直取（EH 档门控）
+    // ---------------------------------------------------------------- 文件名 gid 直配
+
+    /** 下载元数据 → 文件名 → 名称。保留已识别的 GID，即使当前数据包还没有该图库。 */
+    fun matchFile(fileName: String, title: String, archiveGid: Int?,
+                  probe: (String) -> Int, isExpunged: ((Int) -> Boolean)? = null): Int {
+        if (archiveGid != null) return archiveGid
+        val gid = gidFromName(fileName)
+        return if (gid > 0) gid else match(title, probe, isExpunged)
+    }
 
     /**
      * 名称中的 gid 直取（纯数字 或 数字+分隔符前缀；5..9 位）。
-     * 候选仍需调用方用 EhGidIndex 校验存在性（防"题内数字"误配）。
      * @return 候选 gid 或 -1。
      */
     fun gidFromName(raw: String): Int {

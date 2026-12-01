@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <ctime>
 #include <filesystem>
+#include <random>
 #include <set>
 #include <sqlite3.h>
 #include <unordered_map>
@@ -290,7 +291,7 @@ CREATE TABLE IF NOT EXISTS books(
     static const char* kIndexes = R"SQL(
 CREATE INDEX IF NOT EXISTS ix_books_path            ON books(path);
 -- A book is identified per library, so overlapping library roots (e.g. adding
--- both T:\comics and T:\comics\sub) do not steal each other's rows.
+-- both library/comics and library/comics/sub) do not steal each other's rows.
 CREATE UNIQUE INDEX IF NOT EXISTS ux_books_lib_path ON books(lib_id, path);
 CREATE INDEX IF NOT EXISTS ix_books_lib             ON books(lib_id);
 CREATE INDEX IF NOT EXISTS ix_books_lib_id          ON books(lib_id, id);
@@ -687,6 +688,40 @@ int64_t Database::count_books(int64_t lib_id, const std::string& search,
         sqlite3_finalize(st);
     }
     return n;
+}
+
+int64_t Database::random_book_id(int64_t lib_id, const std::string& search,
+                                const std::string& dir_rel, bool recursive,
+                                bool fav_only, int read_state, int64_t exclude_id) {
+    std::lock_guard<std::recursive_mutex> lock(mtx_);
+    if (!db_) return 0;
+    auto filter = make_filter(dir_rel, recursive, search, fav_only, read_state, lib_id);
+    const int exclude_index = filter.next_index;
+    filter.where += " AND books.id<>?" + std::to_string(exclude_index);
+    auto bind = [&](sqlite3_stmt* statement) {
+        int index = 1;
+        bind_filter(statement, filter, lib_id, index);
+        sqlite3_bind_int64(statement, exclude_index, exclude_id);
+    };
+    sqlite3_stmt* statement = nullptr;
+    auto sql = "SELECT COUNT(*) FROM books" + filter.where;
+    if (sqlite3_prepare_v2(db_, sql.c_str(), -1, &statement, nullptr) != SQLITE_OK) return 0;
+    bind(statement);
+    const int64_t count = sqlite3_step(statement) == SQLITE_ROW ? sqlite3_column_int64(statement, 0) : 0;
+    sqlite3_finalize(statement);
+    if (count == 0) return 0;
+
+    // Pick one offset instead of sorting the entire eligible library by RANDOM().
+    thread_local std::mt19937_64 random(std::random_device{}());
+    const auto offset = std::uniform_int_distribution<int64_t>(0, count - 1)(random);
+    sql = "SELECT books.id FROM books" + filter.where + " ORDER BY books.id LIMIT 1 OFFSET ?" +
+          std::to_string(exclude_index + 1);
+    if (sqlite3_prepare_v2(db_, sql.c_str(), -1, &statement, nullptr) != SQLITE_OK) return 0;
+    bind(statement);
+    sqlite3_bind_int64(statement, exclude_index + 1, offset);
+    const int64_t id = sqlite3_step(statement) == SQLITE_ROW ? sqlite3_column_int64(statement, 0) : 0;
+    sqlite3_finalize(statement);
+    return id;
 }
 
 std::vector<Book> Database::page_books(int64_t lib_id, const std::string& search,

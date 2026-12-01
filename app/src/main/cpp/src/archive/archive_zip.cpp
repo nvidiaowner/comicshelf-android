@@ -73,6 +73,16 @@ public:
 
     const std::vector<ArchiveEntry>& entries() const override { return entries_; }
 
+    bool read_named(const std::string& name, std::vector<uint8_t>& out) override {
+        std::lock_guard<std::mutex> lk(mtx_);
+        const int index = mz_zip_reader_locate_file(&zip_, name.c_str(), nullptr, MZ_ZIP_FLAG_IGNORE_PATH);
+        if (index < 0) return false;
+        mz_zip_archive_file_stat st;
+        if (!mz_zip_reader_file_stat(&zip_, (mz_uint)index, &st) || st.m_is_directory) return false;
+        out.resize((size_t)st.m_uncomp_size);
+        return mz_zip_reader_extract_to_mem(&zip_, (mz_uint)index, out.data(), out.size(), 0) != 0;
+    }
+
     bool read(size_t i, std::vector<uint8_t>& out) override {
         std::lock_guard<std::mutex> lk(mtx_);
         if (!opened_ || i >= entries_.size()) return false;

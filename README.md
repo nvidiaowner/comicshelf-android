@@ -103,6 +103,18 @@ gradle :app:assembleDebug          # 或直接用 Android Studio 打开本目录
 
 `local.properties` 需指向你的 Android SDK（`sdk.dir=…`，已被 .gitignore 忽略）。
 首次构建会编译 vendored 的 C++ 第三方库（sqlite/ncnn/aom/libavif/webp/unrar/…），耗时数分钟。
+Windows 上需让原生 Perl（如 Strawberry Perl）可从 PATH 找到，用于 libaom 的构建脚本。
+
+### sgoucomic 定制版
+
+`gradle :app:assembleSgoucomic` 构建独立的 `com.comicshelf.app.sgoucomic`，可与原版并存。
+默认不签名；需要签名时，可通过 `-PsgoucomicSigningConfig=<仓库外的 JSON 路径>` 使用自己的签名配置。
+JSON 字段为 `keystore`（建议用绝对路径）、`storePass`、`alias`、`keyPass`。配置和密钥请保存在仓库外。
+
+- 阅读时默认隐藏系统栏，边缘滑动可临时显示；可在设置中关闭全屏。
+- 书架可切换横条列表和封面墙；打开详情可查看标签，点击标签可按分类检索。
+- 随机阅读沿用当前书库、目录和筛选条件；阅读器中的「随机下一本」排除当前书。
+- 导入自备 EH 数据包后，书籍按归档内 `.ehviewer`、文件名 GID、标题的顺序匹配。支持从系统文件选择器导入 ZIP。
 **发布构建**：`assembleRelease` 后用 `llvm-strip --strip-debug` 处理 `lib/*.so`（去除 DWARF 中的
 构建机路径）再签名——发布纪律见 `PUBLISH.md §21`。
 

@@ -6,6 +6,8 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.comicshelf.app.core.BookCell
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
@@ -40,6 +42,12 @@ class EhTagViewModel : ViewModel() {
     val ui: StateFlow<UiState> = _ui
 
     private var result: EhTagQuery.Result? = null
+    private var nextOffset = 0
+    private var resultJob: Job? = null
+    private var pageJob: Job? = null
+    private var matchCheck: Job? = null
+    private var pickerJob: Job? = null
+    private var shownMatchVersion = -1
     private var activated = false
 
     private val pageSize = 60
@@ -60,16 +68,34 @@ class EhTagViewModel : ViewModel() {
     // ---------------------------------------------------------------- 激活/字典
 
     fun activate() {
-        // v2 升级（幂等、后台、可取消）：keys 版本过期 → 重建 + 全量重匹走用户使用路径触发
         EhEngine.ensureUpToDate()
         val q = EhEngine.tagQuery() ?: run {
             _ui.value = _ui.value.copy(dataReady = false, error = "未载入 E-Hentai 数据包")
             return
         }
         _ui.value = _ui.value.copy(dataReady = true)
-        if (activated) return
-        activated = true
-        loadPicker()
+        if (!activated) {
+            activated = true
+            shownMatchVersion = EhEngine.matchVersion
+            loadPicker()
+        }
+        if (matchCheck?.isActive != true) {
+            matchCheck = viewModelScope.launch {
+                try {
+                    if (!EhEngine.isBusy && q.hasUnindexedBooks()) EhEngine.startMatch()
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    android.util.Log.w("EhTagUi", "无法检查标签匹配索引", e)
+                }
+            }
+        }
+    }
+
+    fun refreshAfterMatch() {
+        if (!activated || shownMatchVersion == EhEngine.matchVersion) return
+        shownMatchVersion = EhEngine.matchVersion
+        if (_ui.value.selected.isNotEmpty()) recompute()
     }
 
     fun setPickerNs(ns: String?) {
@@ -83,20 +109,20 @@ class EhTagViewModel : ViewModel() {
     }
 
     private fun loadPicker() {
+        pickerJob?.cancel()
         val q = EhEngine.tagQuery() ?: return
         val p = _ui.value.picker
         _ui.value = _ui.value.copy(picker = p.copy(loading = true), error = null)
-        viewModelScope.launch {
-            runCatching { q.tags(p.ns, p.query) }
-                .onSuccess { list ->
-                    _ui.value = _ui.value.copy(
-                        picker = _ui.value.picker.copy(tags = list, loading = false))
-                }
-                .onFailure { t ->
-                    _ui.value = _ui.value.copy(
-                        picker = _ui.value.picker.copy(loading = false),
-                        error = "tag 字典读取失败: ${t.message}")
-                }
+        pickerJob = viewModelScope.launch {
+            try {
+                val list = q.tags(p.ns, p.query)
+                _ui.value = _ui.value.copy(picker = _ui.value.picker.copy(tags = list, loading = false))
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _ui.value = _ui.value.copy(picker = _ui.value.picker.copy(loading = false),
+                    error = "tag 字典读取失败: ${e.message}")
+            }
         }
     }
 
@@ -124,6 +150,14 @@ class EhTagViewModel : ViewModel() {
         recompute()
     }
 
+    /** A detail-page tag starts a new search; the older tag panel still appends filters. */
+    fun searchTag(t: EhTagQuery.TagEntry) {
+        _ui.value = _ui.value.copy(selected = listOf(t))
+        showPicker.value = false
+        viewModelScope.launch { gridState.scrollToItem(0) }
+        recompute()
+    }
+
     /** 书籍面板跳转：按 rid 预选 */
     fun applyPreload(rid: Long?) {
         if (rid == null || rid <= 0) return
@@ -137,29 +171,33 @@ class EhTagViewModel : ViewModel() {
     }
 
     private fun recompute() {
-        val q = EhEngine.tagQuery() ?: return
+        resultJob?.cancel()
+        pageJob?.cancel()
+        result = null
+        nextOffset = 0
         val sel = _ui.value.selected
-        if (sel.isEmpty()) {
-            result = null
-            _ui.value = _ui.value.copy(rows = emptyList(), resultTotal = 0, computing = false)
-            return
-        }
-        _ui.value = _ui.value.copy(computing = true, rows = emptyList(), resultTotal = 0, error = null)
+        val q = EhEngine.tagQuery()
+        _ui.value = _ui.value.copy(computing = sel.isNotEmpty() && q != null,
+            rows = emptyList(), resultTotal = 0, loadingMore = false,
+            error = if (q == null) "未载入 E-Hentai 数据包" else null)
+        if (sel.isEmpty() || q == null) return
         val rids = sel.map { it.rid }.toLongArray()
-        viewModelScope.launch {
+        resultJob = viewModelScope.launch {
             val t0 = System.currentTimeMillis()
-            runCatching { q.result(rids, EhEngine.matchVersion) }
-                .onSuccess { r ->
-                    result = r
-                    android.util.Log.i("EhTagUi",
-                        "result rids=${rids.size} total=${r.total} ms=${System.currentTimeMillis() - t0}")
-                    _ui.value = _ui.value.copy(computing = false, resultTotal = r.total)
-                    loadPage(0)
-                }
-                .onFailure { t ->
-                    _ui.value = _ui.value.copy(computing = false,
-                        error = "查询失败: ${t.message}")
-                }
+            try {
+                val r = q.result(rids, EhEngine.matchVersion)
+                val first = q.page(r, 0, pageSize)
+                result = r
+                nextOffset = first.nextOffset
+                val total = r.total - (first.nextOffset - first.rows.size)
+                _ui.value = _ui.value.copy(computing = false, resultTotal = total, rows = first.rows)
+                android.util.Log.i("EhTagUi",
+                    "result rids=${rids.size} total=$total first=${first.rows.size} ms=${System.currentTimeMillis() - t0}")
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _ui.value = _ui.value.copy(computing = false, error = "查询失败: ${e.message}")
+            }
         }
     }
 
@@ -167,28 +205,26 @@ class EhTagViewModel : ViewModel() {
         val r = result ?: return
         val st = _ui.value
         // 首页未落前不触发（避免 derivedStateOf 在空列表误报 needMore → 重复 off=0 查询）
-        if (st.rows.isEmpty() || st.loadingMore || st.rows.size >= r.total) return
-        _ui.value = st.copy(loadingMore = true)
-        loadPage(st.rows.size)
-    }
-
-    private fun loadPage(offset: Int) {
         val q = EhEngine.tagQuery() ?: return
-        val r = result ?: return
-        viewModelScope.launch {
+        if (st.rows.isEmpty() || st.loadingMore || nextOffset >= r.total) return
+        _ui.value = st.copy(loadingMore = true, error = null)
+        val offset = nextOffset
+        pageJob = viewModelScope.launch {
             val t0 = System.currentTimeMillis()
-            runCatching { q.page(r, offset, pageSize) }
-                .onSuccess { rows ->
-                    android.util.Log.i("EhTagUi",
-                        "page off=$offset n=${rows.size} ms=${System.currentTimeMillis() - t0}")
-                    val st = _ui.value
-                    val merged = if (offset == 0) rows else st.rows + rows
-                    _ui.value = st.copy(rows = merged, loadingMore = false)
-                }
-                .onFailure { t ->
-                    _ui.value = _ui.value.copy(loadingMore = false,
-                        error = "分页读取失败: ${t.message}")
-                }
+            try {
+                val page = q.page(r, offset, pageSize)
+                nextOffset = page.nextOffset
+                val now = _ui.value
+                val removed = nextOffset - offset - page.rows.size
+                _ui.value = now.copy(rows = now.rows + page.rows, loadingMore = false,
+                    resultTotal = now.resultTotal - removed)
+                android.util.Log.i("EhTagUi",
+                    "page off=$offset n=${page.rows.size} ms=${System.currentTimeMillis() - t0}")
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _ui.value = _ui.value.copy(loadingMore = false, error = "分页读取失败: ${e.message}")
+            }
         }
     }
 
@@ -203,11 +239,13 @@ class EhTagViewModel : ViewModel() {
         viewModelScope.launch {
             val t0 = System.currentTimeMillis()
             runCatching { q.page(r, 0, n) }
-                .onSuccess { fresh ->
+                .onSuccess { page ->
+                    val fresh = page.rows
                     android.util.Log.i("EhTagUi",
                         "refresh n=$n got=${fresh.size} ms=${System.currentTimeMillis() - t0}")
                     val st = _ui.value
-                    if (st.rows.size == n && fresh.size == n) {
+                    if (result === r && st.rows.size == n && fresh.size == n &&
+                        fresh.map { it.id } == st.rows.map { it.id }) {
                         _ui.value = st.copy(rows = fresh)
                     }
                 }
@@ -217,7 +255,12 @@ class EhTagViewModel : ViewModel() {
     /** 数据包变化（导入/卸载）后调用 */
     fun onDataChanged() {
         activated = false
+        resultJob?.cancel()
+        pageJob?.cancel()
+        matchCheck?.cancel()
+        pickerJob?.cancel()
         result = null
+        nextOffset = 0
         _ui.value = UiState()
     }
 }
