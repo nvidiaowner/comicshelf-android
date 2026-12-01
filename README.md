@@ -1,8 +1,12 @@
 # sgoucomic
 
-sgoucomic 是 [ComicShelf for Android](https://github.com/ptkdLLL/comicshelf-android) 的 Android 阅读器分支，基于上游 [v0.5.19](https://github.com/ptkdLLL/comicshelf-android/releases/tag/v0.5.19)。它保留了本地目录和 SMB/NAS 书库，增加了沉浸式全屏、漫画详情和按当前书架范围随机阅读。
+在 [ComicShelf for Android v0.5.19](https://github.com/ptkdLLL/comicshelf-android/releases/tag/v0.5.19) 的基础上增加了：
 
-本分支提供源码。构建目标为 ARM64、Android 11 及以上；应用 ID 为 `com.comicshelf.app.sgoucomic`，可与原版并存。
+- 全屏阅读，默认隐藏状态栏和导航栏。
+- 横条书架，可切换到封面墙。
+- 漫画详情，可查看书目信息和 EH 标签，点标签按分类检索。
+- 随机阅读，按当前书库、目录和筛选条件抽取，支持「随机下一本」。
+- 从文件选择器导入 EH 数据包，优先按归档内的 `.ehviewer` GID 匹配。
 
 ## 在书架上怎么用
 
@@ -10,7 +14,7 @@ sgoucomic 是 [ComicShelf for Android](https://github.com/ptkdLLL/comicshelf-and
 - **在当前范围里随机读**：先选书库、目录和筛选条件，再点「随机阅读」。窄屏上从「更多功能」进入。随机打开一本后，可在阅读器底栏点「随机下一本」，继续从同一范围抽取，排除当前这一本。
 - **全屏阅读**：进入阅读器时默认隐藏状态栏和导航栏，从屏幕边缘滑动可临时叫出系统栏。可在「设置 → 阅读」或「阅读设置」中关闭「全屏阅读」。
 
-书库支持 ZIP/CBZ、RAR/CBR、图片目录、EPUB 和 PDF。局域网 OCR 与整本翻译沿用 ComicShelf 后端，见[部署说明](backend/README.md)。
+书库可使用本地目录或 SMB/NAS，支持 ZIP/CBZ、RAR/CBR、图片目录、EPUB 和 PDF。局域网 OCR 与整本翻译沿用 ComicShelf 后端，见[部署说明](backend/README.md)。
 
 ## 导入 EH 标签与标题（可选）
 
@@ -21,6 +25,8 @@ sgoucomic 是 [ComicShelf for Android](https://github.com/ptkdLLL/comicshelf-and
 数据包只包含元数据，不含漫画图片。已有自己的补充记录时，可用[增量合并工具](ehmeta-builder/incremental/README.md)生成新包。
 
 ## 从源码构建
+
+本分支提供源码。构建目标为 ARM64、Android 11 及以上；应用 ID 为 `com.comicshelf.app.sgoucomic`，可与原版并存。
 
 已验证的构建环境：JDK 21、Gradle 9.5.x、Android SDK 36、NDK `28.2.13676358`、CMake `3.22.1`。Windows 上还需要能从 `PATH` 找到的原生 Perl（如 Strawberry Perl），用于编译 libaom。
 
