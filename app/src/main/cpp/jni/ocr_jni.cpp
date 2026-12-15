@@ -6,10 +6,12 @@
 #include "ocr/paddle_vl.h"
 #include "ocr/qnn_ocr.h"
 #include "ocr/qnn_vl.h"
-#include "translate/http_client.h"
 #include "util/json_min.h"
 #include "util/logger.h"
 
+#if CS_HAS_NCNN
+#include "gpu.h"
+#endif
 #include <jni.h>
 
 #include <mutex>
@@ -21,17 +23,20 @@ using namespace cs;
 namespace {
 
 std::mutex g_ocr_mtx; // one inference pipeline instance
+#if CS_HAS_NCNN
 ocr::ComicTextDetector g_ctd;
 ocr::PaddleOcrVl g_vl;
+bool g_ctd_ready = false;
+bool g_vl_ready = false;
+#endif
+#if CS_HAS_QNN
 ocr::QnnOcr g_qnn;
 ocr::QnnVl g_qvl;
 ocr::QnnCtbd g_ctbd;
-bool g_ctd_ready = false;
-bool g_vl_ready = false;
 bool g_qnn_ready = false;
 bool g_qvl_ready = false;
 bool g_ctbd_ready = false;
-std::string g_models_dir;
+#endif
 
 std::string to_std(JNIEnv* env, jstring s) {
     if (!s) return {};
@@ -53,14 +58,27 @@ extern "C" {
 JNIEXPORT jboolean JNICALL
 Java_com_comicshelf_app_core_NativeBridge_nativeOcrInit(JNIEnv* env, jobject,
                                                         jstring dir, jboolean use_gpu) {
+#if CS_HAS_NCNN
     std::lock_guard<std::mutex> lk(g_ocr_mtx);
-    g_models_dir = to_std(env, dir);
-    const bool gpu = use_gpu == JNI_TRUE;
-    g_ctd_ready = g_ctd.init(g_models_dir, gpu);
-    g_vl_ready = g_vl.init(g_models_dir, gpu);
+    const std::string models_dir = to_std(env, dir);
+    bool gpu = false;
+#if NCNN_VULKAN
+    gpu = use_gpu == JNI_TRUE && ncnn::get_gpu_count() > 0;
+#endif
+    g_ctd_ready = g_ctd.init(models_dir, gpu);
+    g_vl_ready = g_ctd_ready && g_vl.init(models_dir, gpu);
+    if (gpu && !g_vl_ready) {
+        log_warn("ocr: Vulkan initialization failed; retrying on CPU");
+        gpu = false;
+        g_ctd_ready = g_ctd.init(models_dir, false);
+        g_vl_ready = g_ctd_ready && g_vl.init(models_dir, false);
+    }
     log_info(std::string("ocr init: ctd=") + (g_ctd_ready ? "ok" : "FAIL") +
              " vl=" + (g_vl_ready ? "ok" : "FAIL") + " gpu=" + (gpu ? "1" : "0"));
-    return (g_ctd_ready || g_vl_ready) ? JNI_TRUE : JNI_FALSE;
+    return g_vl_ready ? JNI_TRUE : JNI_FALSE;
+#else
+    return JNI_FALSE;
+#endif
 }
 
 // Detector-only init (ncnn comic-text-detector), used alongside the NPU
@@ -68,10 +86,14 @@ Java_com_comicshelf_app_core_NativeBridge_nativeOcrInit(JNIEnv* env, jobject,
 JNIEXPORT jboolean JNICALL
 Java_com_comicshelf_app_core_NativeBridge_nativeOcrInitCtd(JNIEnv* env, jobject, jstring dir,
                                                            jboolean use_gpu) {
+#if CS_HAS_NCNN
     std::lock_guard<std::mutex> lk(g_ocr_mtx);
     g_ctd_ready = g_ctd.init(to_std(env, dir), use_gpu == JNI_TRUE);
     log_info(std::string("ocr ctd init: ") + (g_ctd_ready ? "ok" : "FAIL"));
     return g_ctd_ready ? JNI_TRUE : JNI_FALSE;
+#else
+    return JNI_FALSE;
+#endif
 }
 
 // NPU path: QNN/HTP context binaries extracted from assets by the app.
@@ -80,11 +102,15 @@ Java_com_comicshelf_app_core_NativeBridge_nativeOcrInitCtd(JNIEnv* env, jobject,
 JNIEXPORT jboolean JNICALL
 Java_com_comicshelf_app_core_NativeBridge_nativeOcrInitQnn(JNIEnv* env, jobject,
                                                            jstring models_dir, jstring data_dir) {
+#if CS_HAS_QNN
     std::lock_guard<std::mutex> lk(g_ocr_mtx);
     g_qnn_ready = g_qnn.init(to_std(env, models_dir), to_std(env, data_dir));
     log_info(std::string("ocr qnn init: ") + (g_qnn_ready ? "ok" : "FAIL") + " " +
              g_qnn.last_error());
     return g_qnn_ready ? JNI_TRUE : JNI_FALSE;
+#else
+    return JNI_FALSE;
+#endif
 }
 
 // NPU VL: PaddleOCR-VL-For-Manga 四图上下文（vl_ctx.bin，与 skel 同目录）。
@@ -93,12 +119,16 @@ Java_com_comicshelf_app_core_NativeBridge_nativeOcrInitQnn(JNIEnv* env, jobject,
 JNIEXPORT jboolean JNICALL
 Java_com_comicshelf_app_core_NativeBridge_nativeOcrInitQnnVl(JNIEnv* env, jobject,
                                                              jstring models_dir) {
+#if CS_HAS_QNN
     std::lock_guard<std::mutex> lk(g_ocr_mtx);
     std::string err;
     g_qvl_ready = g_qvl.init(to_std(env, models_dir), &err);
     log_info(std::string("ocr qnn-vl init: ") + (g_qvl_ready ? "ok" : "FAIL") +
              (g_qvl_ready ? "" : " " + err));
     return g_qvl_ready ? JNI_TRUE : JNI_FALSE;
+#else
+    return JNI_FALSE;
+#endif
 }
 
 // JSON: [{x0,y0,x1,y1,vertical,score}] + {fwdMs, postMs, lines, blocks}
@@ -107,6 +137,7 @@ Java_com_comicshelf_app_core_NativeBridge_nativeOcrDetect(JNIEnv* env, jobject,
                                                           jintArray rgba, jint w, jint h) {
     std::lock_guard<std::mutex> lk(g_ocr_mtx);
     jint* px = env->GetIntArrayElements(rgba, nullptr);
+#if CS_HAS_QNN
     if (g_qnn_ready) {
         auto boxes = g_qnn.detect((const uint8_t*)px, w, h);
         env->ReleaseIntArrayElements(rgba, px, JNI_ABORT);
@@ -131,6 +162,8 @@ Java_com_comicshelf_app_core_NativeBridge_nativeOcrDetect(JNIEnv* env, jobject,
         meta.set("backend", std::string("qnn-htp"));
         return from_std(env, meta.dump());
     }
+#endif
+#if CS_HAS_NCNN
     if (!g_ctd_ready) {
         env->ReleaseIntArrayElements(rgba, px, JNI_ABORT);
         return env->NewStringUTF("{\"error\":\"ctd not ready\"}");
@@ -157,6 +190,10 @@ Java_com_comicshelf_app_core_NativeBridge_nativeOcrDetect(JNIEnv* env, jobject,
     meta.set("lines", (int64_t)t.lines);
     meta.set("blocks", (int64_t)t.blocks);
     return from_std(env, meta.dump());
+#else
+    env->ReleaseIntArrayElements(rgba, px, JNI_ABORT);
+    return env->NewStringUTF("{\"error\":\"ctd not ready\"}");
+#endif
 }
 
 // CTBD 检测器（BalloonTranslator 同款 RT-DETR-V2）：dir 需含
@@ -164,12 +201,16 @@ Java_com_comicshelf_app_core_NativeBridge_nativeOcrDetect(JNIEnv* env, jobject,
 JNIEXPORT jboolean JNICALL
 Java_com_comicshelf_app_core_NativeBridge_nativeOcrInitCtbdQnn(JNIEnv* env, jobject,
                                                                jstring dir) {
+#if CS_HAS_QNN
     std::lock_guard<std::mutex> lk(g_ocr_mtx);
     std::string err;
     g_ctbd_ready = g_ctbd.init(to_std(env, dir), &err);
     log_info(std::string("ocr ctbd init: ") + (g_ctbd_ready ? "ok" : "FAIL") +
              (g_ctbd_ready ? "" : " " + err));
     return g_ctbd_ready ? JNI_TRUE : JNI_FALSE;
+#else
+    return JNI_FALSE;
+#endif
 }
 
 // JSON: [{x0,y0,x1,y1,vertical,score,label,bubble}]（页面坐标，BT 后处理已做：
@@ -177,6 +218,7 @@ Java_com_comicshelf_app_core_NativeBridge_nativeOcrInitCtbdQnn(JNIEnv* env, jobj
 JNIEXPORT jstring JNICALL
 Java_com_comicshelf_app_core_NativeBridge_nativeOcrDetectCtbd(JNIEnv* env, jobject,
                                                               jintArray rgba, jint w, jint h) {
+#if CS_HAS_QNN
     std::lock_guard<std::mutex> lk(g_ocr_mtx);
     if (!g_ctbd_ready)
         return env->NewStringUTF("{\"error\":\"ctbd not ready\"}");
@@ -203,6 +245,9 @@ Java_com_comicshelf_app_core_NativeBridge_nativeOcrDetectCtbd(JNIEnv* env, jobje
     meta.set("postMs", (double)g_ctbd.last_post_ms());
     meta.set("backend", std::string("ctbd-htp"));
     return from_std(env, meta.dump());
+#else
+    return env->NewStringUTF("{\"error\":\"ctbd not ready\"}");
+#endif
 }
 
 // 小框快速通道：PP-OCRv5 rec（~0.16s），用于标点/极短小框，
@@ -210,6 +255,7 @@ Java_com_comicshelf_app_core_NativeBridge_nativeOcrDetectCtbd(JNIEnv* env, jobje
 JNIEXPORT jbyteArray JNICALL
 Java_com_comicshelf_app_core_NativeBridge_nativeOcrRecSmall(JNIEnv* env, jobject,
                                                             jintArray rgba, jint w, jint h) {
+#if CS_HAS_QNN
     std::lock_guard<std::mutex> lk(g_ocr_mtx);
     if (!g_qnn_ready) return nullptr;
     jint* px = env->GetIntArrayElements(rgba, nullptr);
@@ -219,6 +265,9 @@ Java_com_comicshelf_app_core_NativeBridge_nativeOcrRecSmall(JNIEnv* env, jobject
     jbyteArray out = env->NewByteArray((jsize)text.size());
     env->SetByteArrayRegion(out, 0, (jsize)text.size(), (const jbyte*)text.data());
     return out;
+#else
+    return nullptr;
+#endif
 }
 
 // Returns recognized text for one crop (byte[] UTF-8), or null.
@@ -228,13 +277,19 @@ Java_com_comicshelf_app_core_NativeBridge_nativeOcrVl(JNIEnv* env, jobject,
     std::lock_guard<std::mutex> lk(g_ocr_mtx);
     jint* px = env->GetIntArrayElements(rgba, nullptr);
     std::string text;
+#if CS_HAS_QNN
     if (g_qvl_ready) {
         text = g_qvl.ocr((const uint8_t*)px, w, h);
     } else if (g_qnn_ready) {
         text = g_qnn.recognize((const uint8_t*)px, w, h);
-    } else if (g_vl_ready) {
+    } else
+#endif
+#if CS_HAS_NCNN
+    if (g_vl_ready) {
         text = g_vl.ocr((const uint8_t*)px, w, h);
-    }
+    } else
+#endif
+    { /* OCR backend not ready. */ }
     env->ReleaseIntArrayElements(rgba, px, JNI_ABORT);
     if (text.empty()) return nullptr;
     jbyteArray out = env->NewByteArray((jsize)text.size());
@@ -272,14 +327,20 @@ Java_com_comicshelf_app_core_NativeBridge_nativeOcrVlPage(JNIEnv* env, jobject,
         off += (size_t)w[i] * (size_t)h[i];
     }
     std::vector<std::string> texts;
+#if CS_HAS_QNN
     if (g_qvl_ready) {
         texts = g_qvl.ocr_batch(ptrs, vw, vh, vcap.empty() ? nullptr : &vcap);
     } else if (g_qnn_ready) {              // 无 VL 时退化为逐段 rec
         for (int i = 0; i < n; ++i)
             texts.push_back(g_qnn.recognize(ptrs[i], vw[i], vh[i]));
-    } else if (g_vl_ready) {
+    } else
+#endif
+#if CS_HAS_NCNN
+    if (g_vl_ready) {
         for (int i = 0; i < n; ++i) texts.push_back(g_vl.ocr(ptrs[i], vw[i], vh[i]));
-    }
+    } else
+#endif
+    { texts.resize(n); }
     env->ReleaseIntArrayElements(px, p, JNI_ABORT);
     env->ReleaseIntArrayElements(ws, w, JNI_ABORT);
     env->ReleaseIntArrayElements(hs, h, JNI_ABORT);
@@ -288,11 +349,13 @@ Java_com_comicshelf_app_core_NativeBridge_nativeOcrVlPage(JNIEnv* env, jobject,
     for (auto& t : texts) arr.push_back(json::Value(t));
     json::Value o = json::Value::make_object();
     o.set("texts", arr);
+#if CS_HAS_QNN
     const auto& tt = g_qvl.last_timings();
     o.set("vis", tt.vision_ms);
     o.set("pf", tt.prefill_ms);
     o.set("dec", tt.decode_ms);
     o.set("total", tt.total_ms);
+#endif
     return from_std(env, o.dump());
 }
 
@@ -300,6 +363,7 @@ Java_com_comicshelf_app_core_NativeBridge_nativeOcrVlPage(JNIEnv* env, jobject,
 JNIEXPORT jstring JNICALL
 Java_com_comicshelf_app_core_NativeBridge_nativeOcrVlTimings(JNIEnv* env, jobject) {
     std::lock_guard<std::mutex> lk(g_ocr_mtx);
+#if CS_HAS_QNN
     if (g_qvl_ready) {
         const auto& t = g_qvl.last_timings();
         json::Value o = json::Value::make_object();
@@ -326,6 +390,8 @@ Java_com_comicshelf_app_core_NativeBridge_nativeOcrVlTimings(JNIEnv* env, jobjec
         o.set("backend", std::string("qnn-htp-v73"));
         return from_std(env, o.dump());
     }
+#endif
+#if CS_HAS_NCNN
     const auto& t = g_vl.last_timings();
     json::Value o = json::Value::make_object();
     o.set("pre", t.preprocess_ms);
@@ -337,112 +403,11 @@ Java_com_comicshelf_app_core_NativeBridge_nativeOcrVlTimings(JNIEnv* env, jobjec
     o.set("patches", (int64_t)t.patches);
     o.set("imgTokens", (int64_t)t.image_tokens);
     o.set("outTokens", (int64_t)t.out_tokens);
+    o.set("backend", std::string(g_vl.gpu_active() ? "ncnn-vulkan" : "ncnn-cpu-simd"));
     return from_std(env, o.dump());
-}
-
-// LLM translation via OpenAI-compatible chat completions.
-// texts_json: JSON array of source strings; returns JSON array of translations
-// or {"error": "..."}.
-JNIEXPORT jstring JNICALL
-Java_com_comicshelf_app_core_NativeBridge_nativeLlmTranslate(JNIEnv* env, jobject,
-                                                             jstring base_url,
-                                                             jstring api_key,
-                                                             jstring model,
-                                                             jstring prompt,
-                                                             jstring texts_json,
-                                                             jstring glossary_json) {
-    const std::string url = to_std(env, base_url);
-    const std::string key = to_std(env, api_key);
-    const std::string mdl = to_std(env, model);
-    const std::string pfx = to_std(env, prompt);
-    json::Value texts;
-    if (!json::parse(to_std(env, texts_json), texts, nullptr) || !texts.is_array())
-        return from_std(env, "{\"error\":\"bad texts\"}");
-    json::Value glossary;
-    const bool has_glossary =
-        json::parse(to_std(env, glossary_json), glossary, nullptr) && glossary.is_array();
-
-    // numbered source lines; the LLM answers with numbered translations.
-    std::string src;
-    for (size_t i = 0; i < texts.as_array().size(); ++i) {
-        src += std::to_string(i + 1) + ". " + texts.as_array()[i].as_string() + "\n";
-    }
-    std::string sys = pfx.empty()
-        ? "You are a professional manga/comic translator. Translate each numbered "
-          "Japanese text line into natural Simplified Chinese, keeping the line numbers. "
-          "Keep onomatopoeia short. Answer with ONLY the numbered translated lines."
-        : pfx;
-    if (has_glossary) {
-        sys += "\nGlossary (apply when matching terms appear):";
-        for (const auto& g : glossary.as_array())
-            sys += "\n" + g["src"].as_string() + " => " + g["dst"].as_string();
-    }
-
-    json::Value body = json::Value::make_object();
-    body.set("model", mdl.empty() ? "gpt-4o-mini" : mdl);
-    json::Value msgs = json::Value::make_array();
-    {
-        json::Value m = json::Value::make_object();
-        m.set("role", "system");
-        m.set("content", sys);
-        msgs.push_back(m);
-        json::Value u = json::Value::make_object();
-        u.set("role", "user");
-        u.set("content", src);
-        msgs.push_back(u);
-    }
-    body.set("messages", msgs);
-    body.set("temperature", 0.1);
-    body.set("max_tokens", 2048);
-
-    http::Request req;
-    req.method = "POST";
-    req.url = url; // full endpoint URL, e.g. http://ip:8000/v1/chat/completions
-    req.content_type = "application/json";
-    req.body = body.dump();
-    if (!key.empty()) req.headers.push_back({"Authorization", "Bearer " + key});
-    req.timeout_ms = 60000;
-    http::Response r = http::request(req);
-    if (!r.ok) {
-        json::Value o = json::Value::make_object();
-        o.set("error", r.error.empty() ? "transport" : r.error);
-        return from_std(env, o.dump());
-    }
-    json::Value resp;
-    std::string perr;
-    if (r.status != 200 || !json::parse(r.body, resp, &perr) ||
-        !resp["choices"].is_array() || resp["choices"].as_array().empty()) {
-        json::Value o = json::Value::make_object();
-        o.set("error", "llm http " + std::to_string(r.status) + ": " +
-                           r.body.substr(0, 200));
-        return from_std(env, o.dump());
-    }
-    const std::string answer =
-        resp["choices"].as_array()[0]["message"]["content"].as_string();
-
-    // parse numbered lines back
-    json::Value out = json::Value::make_array();
-    std::vector<std::string> got(texts.as_array().size());
-    size_t pos = 0;
-    while (pos < answer.size()) {
-        size_t eol = answer.find('\n', pos);
-        std::string line = answer.substr(pos, eol == std::string::npos
-                                                  ? std::string::npos
-                                                  : eol - pos);
-        pos = eol == std::string::npos ? answer.size() : eol + 1;
-        size_t dot = line.find('.');
-        if (dot == std::string::npos || dot > 4) continue;
-        long idx = strtol(line.c_str(), nullptr, 10);
-        if (idx >= 1 && idx <= (long)got.size()) {
-            std::string t = line.substr(dot + 1);
-            while (!t.empty() && (t.front() == ' ' || t.front() == '\t')) t.erase(t.begin());
-            got[idx - 1] = t;
-        }
-    }
-    for (const auto& g : got) out.push_back(g.empty() ? std::string("?") : g);
-    json::Value wrap = json::Value::make_object();
-    wrap.set("texts", out);
-    return from_std(env, wrap.dump());
+#else
+    return env->NewStringUTF("{}");
+#endif
 }
 
 } // extern "C"

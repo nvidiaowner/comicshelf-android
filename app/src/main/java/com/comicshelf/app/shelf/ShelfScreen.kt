@@ -379,38 +379,7 @@ fun ShelfScreen(
                                 )
                             }
                         }
-                        if (wide) {
-                        var filterMenu by remember { mutableStateOf(false) }
-                        IconButton(onClick = { filterMenu = true }) {
-                            Icon(Icons.Filled.Visibility, "过滤")
-                        }
-                        DropdownMenu(expanded = filterMenu, onDismissRequest = { filterMenu = false }) {
-                            DropdownMenuItem(
-                                text = { Text((if (query.favOnly) "● " else "○ ") + "只看收藏") },
-                                onClick = { vm.setFilters(!query.favOnly, query.readState) },
-                            )
-                            DropdownMenuItem(
-                                text = {
-                                    Text(when (query.readState) {
-                                        0 -> "● 未读"; 1 -> "● 在读"; 2 -> "● 读完"
-                                        else -> "○ 全部状态"
-                                    })
-                                },
-                                onClick = {
-                                    val next = query.readState + 1
-                                    vm.setFilters(query.favOnly, if (next > 2) -1 else next)
-                                },
-                            )
-                            DropdownMenuItem(
-                                text = { Text((if (query.recursive) "● " else "○ ") + "含子目录") },
-                                onClick = { vm.setRecursive(!query.recursive) },
-                            )
-                        }
-                        IconButton(onClick = { vm.rescan() }) {
-                            Icon(Icons.Filled.Refresh, "重扫")
-                        }
-                        // 手动重提失败封面：清掉失败标记（含永久失败），可见格立即重新轮询
-                        IconButton(onClick = {
+                        val retryFailedCoversAction: () -> Unit = {
                             scope.launch {
                                 val n = withContext(CoreDispatcher) {
                                     NativeBridge.retryFailedCovers()
@@ -424,9 +393,37 @@ fun ShelfScreen(
                                     Toast.LENGTH_SHORT,
                                 ).show()
                             }
-                        }) {
-                            Icon(Icons.Filled.Autorenew, "重提失败封面")
                         }
+                        val readStateLabel = when (query.readState) {
+                            0 -> "● 未读"; 1 -> "● 在读"; 2 -> "● 读完"
+                            else -> "○ 全部状态"
+                        }
+                        val cycleReadState: () -> Unit = {
+                            val next = query.readState + 1
+                            vm.setFilters(query.favOnly, if (next > 2) -1 else next)
+                        }
+                        if (wide) {
+                            var filterMenu by remember { mutableStateOf(false) }
+                            IconButton(onClick = { filterMenu = true }) {
+                                Icon(Icons.Filled.Visibility, "过滤")
+                            }
+                            DropdownMenu(expanded = filterMenu, onDismissRequest = { filterMenu = false }) {
+                                DropdownMenuItem(
+                                    text = { Text((if (query.favOnly) "● " else "○ ") + "只看收藏") },
+                                    onClick = { vm.setFilters(!query.favOnly, query.readState) },
+                                )
+                                DropdownMenuItem(text = { Text(readStateLabel) }, onClick = cycleReadState)
+                                DropdownMenuItem(
+                                    text = { Text((if (query.recursive) "● " else "○ ") + "含子目录") },
+                                    onClick = { vm.setRecursive(!query.recursive) },
+                                )
+                            }
+                            IconButton(onClick = { vm.rescan() }) {
+                                Icon(Icons.Filled.Refresh, "重扫")
+                            }
+                            IconButton(onClick = retryFailedCoversAction) {
+                                Icon(Icons.Filled.Autorenew, "重提失败封面")
+                            }
                         } else {
                             // G-H6 窄屏：过滤三项 + 重扫 + 重提收进溢出菜单（功能等价，纯布局响应式）
                             var overflow by remember { mutableStateOf(false) }
@@ -454,17 +451,8 @@ fun ShelfScreen(
                                     },
                                 )
                                 DropdownMenuItem(
-                                    text = {
-                                        Text(when (query.readState) {
-                                            0 -> "● 未读"; 1 -> "● 在读"; 2 -> "● 读完"
-                                            else -> "○ 全部状态"
-                                        })
-                                    },
-                                    onClick = {
-                                        val next = query.readState + 1
-                                        vm.setFilters(query.favOnly, if (next > 2) -1 else next)
-                                        overflow = false
-                                    },
+                                    text = { Text(readStateLabel) },
+                                    onClick = { cycleReadState(); overflow = false },
                                 )
                                 DropdownMenuItem(
                                     text = { Text((if (query.recursive) "● " else "○ ") + "含子目录") },
@@ -476,22 +464,7 @@ fun ShelfScreen(
                                 )
                                 DropdownMenuItem(
                                     text = { Text("重提失败封面") },
-                                    onClick = {
-                                        overflow = false
-                                        scope.launch {
-                                            val n = withContext(CoreDispatcher) {
-                                                NativeBridge.retryFailedCovers()
-                                            }
-                                            PdfMetaService.invalidateAll()
-                                            coverRetryGen.value++
-                                            Toast.makeText(
-                                                ctx,
-                                                if (n > 0) "已重置 $n 个失败封面，重新提取中…"
-                                                else "已重新排队可见封面",
-                                                Toast.LENGTH_SHORT,
-                                            ).show()
-                                        }
-                                    },
+                                    onClick = { overflow = false; retryFailedCoversAction() },
                                 )
                             }
                         }
@@ -969,9 +942,11 @@ internal fun CoverCell(
                 .background(coverPlaceholder),
         ) {
             val slot by produceCoverState(cell.id, lowFi)
-            if (slot.bmp != null) {
+            val coverBmp = slot.bmp
+            if (coverBmp != null) {
+                val coverImage = remember(coverBmp) { coverBmp.asImageBitmap() }
                 Image(
-                    bitmap = slot.bmp!!.asImageBitmap(),
+                    bitmap = coverImage,
                     contentDescription = coverDescription,
                     contentScale = ContentScale.Crop,
                     modifier = Modifier.fillMaxSize(),
@@ -1074,16 +1049,16 @@ internal data class CoverSlot(val bmp: Bitmap? = null, val unavailable: Boolean 
 /** “重提失败封面”代际：顶部按钮触发 +1，所有可见单元格立即重新轮询。 */
 private val coverRetryGen = mutableStateOf(0)
 
-/** 单次原生轮询（工作线程）：status 1=生成中 2=就绪 3=不可用。 */
-private suspend fun pollCover(bookId: Long): Pair<Int, Bitmap?> = withContext(CoreDispatcher) {
-    // nativeCoverPoll -> Object[3]: int[1] status, int[2] {w,h}, byte[] rgba
-    val bundle = NativeBridge.coverPoll(bookId) ?: return@withContext 1 to null
+/** 单次原生轮询：JNI 取字节在 CoreDispatcher，像素转换移至 Default，避免阻塞单线程元数据队列。 */
+private suspend fun pollCover(bookId: Long): Pair<Int, Bitmap?> {
+    val bundle = withContext(CoreDispatcher) { NativeBridge.coverPoll(bookId) } ?: return 1 to null
     val status = (bundle[0] as? IntArray)?.get(0) ?: 1
-    if (status != 2) return@withContext status to null
-    val dims = bundle[1] as? IntArray ?: return@withContext 1 to null
-    val px = bundle[2] as? ByteArray ?: return@withContext 1 to null
-    val bmp = if (dims.size < 2 || px.isEmpty()) null else CoverStore.rgbaToBitmap(dims, px)
-    if (bmp == null) 3 to null else 2 to bmp
+    if (status != 2) return status to null
+    val dims = bundle[1] as? IntArray ?: return 1 to null
+    val px = bundle[2] as? ByteArray ?: return 1 to null
+    if (dims.size < 2 || px.isEmpty()) return 3 to null
+    val bmp = withContext(Dispatchers.Default) { CoverStore.rgbaToBitmap(dims, px) }
+    return if (bmp == null) 3 to null else 2 to bmp
 }
 
 /**
@@ -1316,8 +1291,8 @@ private fun SmbLibraryForm(vm: ShelfViewModel, onAdded: () -> Unit) {
 
     Column {
         Text(
-            "直接粘贴 NAS 地址也行：smb://nas.example/share/dir 、 " +
-                "nas.example/share/dir 或 Windows 形式 \\\\nas.example\\share\\dir —— " +
+            "直接粘贴 NAS 地址也行：smb://192.168.1.10/share/dir 、 " +
+                "192.168.1.10/share/dir 或 Windows 形式 \\\\192.168.1.10\\share\\dir —— " +
                 "会自动拆成下面三格（主机 / 共享名 / 子目录）。\n" +
                 "不确定共享名就点“列出共享”，不确定目录就点“浏览…”。密码只保存在本机应用私有目录。",
             style = MaterialTheme.typography.bodySmall,
@@ -1337,7 +1312,7 @@ private fun SmbLibraryForm(vm: ShelfViewModel, onAdded: () -> Unit) {
         )
         Spacer(Modifier.height(6.dp))
         OutlinedTextField(host, { host = it }, Modifier.fillMaxWidth(), singleLine = true,
-                          label = { Text("主机 host[:端口]（如 nas.example）") })
+                          label = { Text("主机 host[:端口]（如 192.168.1.10）") })
         Spacer(Modifier.height(6.dp))
         Row(verticalAlignment = Alignment.CenterVertically) {
             OutlinedTextField(share, { share = it }, Modifier.weight(1f), singleLine = true,

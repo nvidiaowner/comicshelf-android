@@ -119,9 +119,12 @@ curl -s -X POST http://127.0.0.1:8787/chat -H 'Content-Type: application/json' \
 
 | 键 | 默认 | 说明 |
 |---|---|---|
+| `CS_BACKEND_HOST` | `0.0.0.0` | 接收 App 请求的地址；仅通过 ADB 反向转发使用时可设 `127.0.0.1` |
 | `CS_BACKEND_PORT` | `8787` | cs-backend 端口（App 要连的） |
+| `CS_BACKEND_PYTHON` | 空 | 默认使用部署目录的 `venv`；也可填已装好后端依赖的 Python 可执行文件绝对路径，仅用于运行后端和自检 |
 | `LLAMA_PORT` | `8080` | 本机 llama-server 端口（仅 127.0.0.1） |
 | `LLAMA_URL` | 空 | **空=本机托管 llama**；填 `http://host:port` 则用外部 OpenAI 兼容服务（ollama / LM Studio / Sakura），不再起本地 llama |
+| `LLAMA_MODEL` | 空 | 接已有翻译服务时，填写该服务 `/v1/models` 返回的模型 ID；留空保持原来的 `local` |
 | `CS_OCR_DEVICE` | 空 | 空=自动 `cuda > mps > cpu`；可强指 `cuda/mps/cpu` |
 | `CS_MODELS_DIR` | 空 | 空=`./models`；也可指向别处已有模型 |
 | `CS_LLAMA_BIN` | 空 | 空=自动找（`PATH` → `./bin/` → llama-cpp-python） |
@@ -130,6 +133,8 @@ curl -s -X POST http://127.0.0.1:8787/chat -H 'Content-Type: application/json' \
 | `PIP_INDEX_URL` | 空 | 空=自动探测（官方 PyPI 不通自动切清华 → 阿里镜像）；也可显式指定（标准 pip 变量，影响 venv 内所有 pip 操作） |
 | `CS_TORCH_INDEX` | 空 | 空=自动探测（官方 pytorch 源不通自动切阿里/SJTU 镜像）；也可显式指定，如 `https://download.pytorch.org/whl/cu121` |
 | `EXTRA_LLAMA_ARGS` | 空 | 追加给 llama-server 的参数（如 `--threads 12`） |
+
+显式设置 `CS_OCR_DEVICE=cuda` 后，CUDA 不可用时 `/health` 会报告识字模型未就绪，不改用 CPU。留空仍会自动选设备。`config.env` 可同时设 `CUDA_VISIBLE_DEVICES` 选择显卡、`PYTORCH_CUDA_ALLOC_CONF` 配置 OCR 进程的显存分配、`HF_HOME` 指定模型代码缓存目录。
 
 其它可用的环境变量：`CS_DET_PROVIDERS`（覆盖检测器 onnxruntime providers，如 `CUDAExecutionProvider,CPUExecutionProvider`）。
 `PYTORCH_ENABLE_MPS_FALLBACK=1` 由部署器自动设置（MPS 未实现算子回退 CPU 而非报错）。
@@ -158,7 +163,7 @@ models/
 | 环节 | 模型 | 运行时 | 加速（自动探测） | 实测（M 系 Mac） |
 |---|---|---|---|---|
 | 检测 | **CTBD**（RT-DETR-V2） | onnxruntime | CPU（有 `onnxruntime-gpu` 时自动 CUDA EP） | **123~135ms/页**（含前后处理） |
-| OCR | **PaddleOCR-VL-For-Manga** | torch 2.x + transformers **4.57.6**（= BT 官方 pin，勿升级）+ einops；`trust_remote_code=True`，fp16（CUDA/MPS）/fp32（CPU） | **MPS**（Apple GPU）；NVIDIA→**CUDA**；否则 CPU（自动降级并打日志） | **~0.15-0.9s/块**；单页 1.3~9.2s |
+| OCR | **PaddleOCR-VL-For-Manga** | torch 2.x + transformers **4.57.6**（= BT 官方 pin，勿升级）+ einops；`trust_remote_code=True`，fp16（CUDA/MPS）/fp32（CPU） | 自动选择 **CUDA** / **MPS** / CPU，也可指定设备 | **~0.15-0.9s/块**；单页 1.3~9.2s |
 | 翻译 | **Hy-MT2-1.8B-Q4_K_M**（腾讯 Hunyuan-MT2） | llama.cpp `llama-server`（或 llama-cpp-python） | **Metal**（`-ngl 99`）/ CUDA / CPU（`-ngl 0`） | **130~200 tok/s**；25 行整页 ≈3s |
 
 **版本要点**

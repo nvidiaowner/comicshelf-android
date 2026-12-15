@@ -88,6 +88,12 @@ object OnDeviceTranslator {
     }
 
     private suspend fun ensureInitLocked(): Boolean {
+        val backend = OcrBackend.load()
+        if (backend == OcrBackend.PP_OCR) return initPpOcr()
+        if (backend != OcrBackend.NPU && initNcnn(backend == OcrBackend.VULKAN)) return true
+        // 显式 CPU 模式不切换到 NPU/NNAPI；Vulkan 缺少 ncnn 模型时保留旧识别路径。
+        if (backend == OcrBackend.SIMD) return false
+
         // Preferred path: PP-OCR det+rec on the Hexagon NPU through QNN (2.50
         // runtime, context binary compiled for this HTP).
         val qnnDir = withContext(Dispatchers.IO) { stageQnnAssets() }
@@ -109,7 +115,7 @@ object OnDeviceTranslator {
                     Log.i("OnDeviceTr", "CTBD detector init=" + (if (ctbd) "ok" else "FAIL"))
                 }
                 // 识别器升级：PaddleOCR-VL-For-Manga（448²，4 图合一 NPU 上下文）
-                val vlDir = vlModelDir()
+                val vlDir = OcrModels.find(OcrBackend.NPU)?.absolutePath
                 if (vlDir != null) {
                     vl = withContext(Dispatchers.IO) {
                         runCatching { NativeBridge.ocrInitQnnVl(vlDir) }.getOrDefault(false)
@@ -130,17 +136,26 @@ object OnDeviceTranslator {
             }
             Log.w("OnDeviceTr", "QNN init failed; falling back")
         }
-        val ortOk = withContext(Dispatchers.IO) { runCatching { OnnxOcr.init() }.getOrDefault(false) }
-        if (ortOk) {
+        if (initPpOcr()) return true
+        Log.w("OnDeviceTr", "onnxruntime init failed; falling back to ncnn")
+        return backend == OcrBackend.NPU && initNcnn(true)
+    }
+
+    private suspend fun initPpOcr(): Boolean {
+        val ok = withContext(Dispatchers.IO) { runCatching { OnnxOcr.init() }.getOrDefault(false) }
+        if (ok) {
             ort = true
             initialized = true
             Log.i("OnDeviceTr", "OCR backend: onnxruntime (${OnnxOcr.backend}) det+rec")
-            return true
         }
-        Log.w("OnDeviceTr", "onnxruntime init failed; falling back to ncnn")
-        val dir = findModelsDir() ?: return false
-        val gpu = CsSettings.bool("ocr_gpu", true)
-        initialized = withContext(Dispatchers.IO) { NativeBridge.ocrInit(dir, gpu) }
+        return ok
+    }
+
+    private suspend fun initNcnn(gpu: Boolean): Boolean {
+        initialized = withContext(Dispatchers.IO) {
+            val dir = OcrModels.find(if (gpu) OcrBackend.VULKAN else OcrBackend.SIMD)
+            dir != null && NativeBridge.ocrInit(dir.absolutePath, gpu)
+        }
         return initialized
     }
 
@@ -172,23 +187,6 @@ object OnDeviceTranslator {
         return dst.absolutePath
     }
 
-    /**
-     * PaddleOCR-VL-For-Manga 模型包目录（vl_ctx.bin ~2.4GB + 嵌入表等）。
-     * 查找顺序：设置项 vl_model_dir → 应用外部目录/vlmodel → /sdcard/ComicShelfModels/vlmodel
-     */
-    private fun vlModelDir(): String? {
-        val ext = AppContextHolder.app.getExternalFilesDir(null)
-        val cands = buildList {
-            val custom = runCatching { CsSettings.get("vl_model_dir", "") }.getOrDefault("")
-            if (custom.isNotBlank()) add(File(custom))
-            if (ext != null) add(File(ext, "vlmodel"))
-            add(File("/sdcard/ComicShelfModels/vlmodel"))
-        }
-        return cands.firstOrNull {
-            it.isDirectory && File(it, "vl_ctx.bin").isFile && File(it, "vl_embed_f16.bin").isFile
-        }?.absolutePath
-    }
-
     /** CTBD 检测器模型包（ctbd_ctx.bin + libQnnHtpV73Skel.so 同目录）。 */
     private fun ctbdModelDir(): String? {
         val ext = AppContextHolder.app.getExternalFilesDir(null)
@@ -201,16 +199,6 @@ object OnDeviceTranslator {
         return cands.firstOrNull {
             it.isDirectory && File(it, "ctbd_ctx.bin").isFile
         }?.absolutePath
-    }
-
-    private fun findModelsDir(): String? {
-        val cands = listOf(
-            File(AppContextHolder.cacheDir, "models"),
-            File("/storage/emulated/0/Android/data/com.comicshelf.app/files/models"),
-            File("/sdcard/ComicShelfModels"),
-        )
-        return cands.firstOrNull { it.isDirectory && File(it, "vl_step.ncnn.param").exists() }
-            ?.absolutePath
     }
 
     data class Box(val x0: Float, val y0: Float, val x1: Float, val y1: Float,
@@ -460,10 +448,12 @@ object OnDeviceTranslator {
                 translated = withContext(Dispatchers.IO) { localTranslate(sources) }
                 localMs = (System.nanoTime() - t2) / 1e6
                 if (translated != null) engineTag = "local"
-                else Log.w("OnDeviceTr", "本机模型翻译失败，回退旁车服务")
+                else if (!CsSettings.bool("llm_remote_fallback", true)) {
+                    Log.w("OnDeviceTr", "本机模型翻译失败；未允许发送到网关")
+                    return@withContext null
+                } else Log.w("OnDeviceTr", "本机模型翻译失败，改用已配置的网关")
             }
             if (translated == null) {
-                val glossary = runCatching { CsSettings.get("glossary_cache", "[]") }.getOrDefault("[]")
                 val realGlossary = withContext(CoreDispatcher) { NativeBridge.glossary() }
                 val url = CsSettings.get("llm_url", "")
                 if (url.isBlank()) {
@@ -473,22 +463,15 @@ object OnDeviceTranslator {
                         Result(bmp, sources, sources, "no-llm") else null
                 }
                 val t2 = System.nanoTime()
-                val resp = withContext(Dispatchers.IO) {
-                    NativeBridge.llmTranslate(
-                        url,
-                        CsSettings.get("llm_key", ""),
-                        CsSettings.get("llm_model", ""),
-                        CsSettings.get("llm_prompt", ""),
-                        JSONArray(sources).toString(),
-                        realGlossary,
-                    )
+                translated = withContext(Dispatchers.IO) {
+                    runCatching {
+                        LlmGateway.translate(url, CsSettings.get("llm_key", ""),
+                            CsSettings.get("llm_model", ""), CsSettings.get("llm_prompt", ""),
+                            sources, realGlossary)
+                    }.onFailure { Log.w("OnDeviceTr", "llm failed: ${it.message}") }.getOrNull()
                 }
                 val llmMs = (System.nanoTime() - t2) / 1e6
-                translated = JSONObject(resp).optJSONArray("texts")?.let { toStringList(it) }
-                if (translated == null) {
-                    Log.w("OnDeviceTr", "llm failed: $resp")
-                    return@withContext null
-                }
+                if (translated == null) return@withContext null
                 localMs = llmMs
             }
 

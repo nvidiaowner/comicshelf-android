@@ -315,9 +315,7 @@ else()
 endif()
 
 # ---------------------------------------------------------------- comicshelf (JNI)
-# 端侧 NPU OCR（ocr/ctbd_qnn、qnn_ocr、qnn_vl、paddle_vl + jni/ocr_jni.cpp）依赖高通
-# QNN SDK 头文件与**不可再分发**的运行时库。仓库不含 ocr/qnn_inc 时自动裁剪该路径：
-# 局域网后端（cs-backend）模式不受影响；如需端侧 NPU OCR，请自备 QNN SDK 放入 ocr/qnn_inc。
+# NPU OCR 依赖自行准备的 QNN SDK；ncnn 的 Vulkan/CPU OCR 不依赖 QNN。
 set(CS_QNN_INC "${CMAKE_CURRENT_SOURCE_DIR}/ocr/qnn_inc"
     CACHE PATH "QNN SDK 头文件目录（可选，自备）")
 set(CS_HAS_QNN OFF)
@@ -326,13 +324,15 @@ if(EXISTS "${CS_QNN_INC}/QnnBackend.h")
 endif()
 
 file(GLOB JNI_SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/jni/*.cpp)
+set(OCR_SOURCES "")
+if(CS_HAS_NCNN)
+    list(APPEND OCR_SOURCES ocr/ctd_det.cpp ocr/paddle_vl.cpp)
+endif()
 if(CS_HAS_QNN)
-    file(GLOB OCR_SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/ocr/*.cpp)
+    list(APPEND OCR_SOURCES ocr/ctbd_qnn.cpp ocr/qnn_ocr.cpp ocr/qnn_vl.cpp)
 else()
-    set(OCR_SOURCES "")
-    list(REMOVE_ITEM JNI_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/jni/ocr_jni.cpp")
     message(WARNING "QNN SDK 头文件缺失(${CS_QNN_INC})：端侧 NPU OCR 路径已裁剪"
-                    "（局域网后端模式不受影响）")
+                    "（Vulkan、CPU 和局域网后端模式不受影响）")
 endif()
 add_library(comicshelf SHARED ${JNI_SOURCES} ${OCR_SOURCES})
 target_include_directories(comicshelf PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})

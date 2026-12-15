@@ -32,6 +32,7 @@
 
 #include <android/bitmap.h>
 #include <jni.h>
+#include <sqlite3.h>
 
 #include <algorithm>
 #include <atomic>
@@ -290,8 +291,8 @@ Java_com_comicshelf_app_core_NativeBridge_nativeStop(JNIEnv*, jobject) {
     // autosync 的 stop()（含 worker join）必须在 g_bridge_mtx 之外执行，
     // 且必须先于 lib.reset() 完成——worker 持有 lib_ 引用（锁序 op → bridge）。
     std::unique_ptr<AutoSync> dead;
+    std::lock_guard<std::mutex> al(g_autosync_mtx);
     {
-        std::lock_guard<std::mutex> al(g_autosync_mtx);
         std::lock_guard<std::mutex> lk(g_bridge_mtx);
         if (!g_core.started) return;
         g_readers.clear();
@@ -310,6 +311,40 @@ Java_com_comicshelf_app_core_NativeBridge_nativeStop(JNIEnv*, jobject) {
 }
 
 // ---------------------------------------------------------------- settings
+
+JNIEXPORT void JNICALL
+Java_com_comicshelf_app_core_NativeBridge_nativeBackupDatabase(JNIEnv* env, jobject,
+                                                               jstring source, jstring destination) {
+    sqlite3* src = nullptr;
+    sqlite3* dst = nullptr;
+    std::string error;
+    const auto source_path = to_std(env, source);
+    const auto destination_path = to_std(env, destination);
+    int rc = sqlite3_open_v2(source_path.c_str(), &src, SQLITE_OPEN_READONLY, nullptr);
+    if (rc != SQLITE_OK) {
+        error = src ? sqlite3_errmsg(src) : "Cannot open source database";
+    } else {
+        rc = sqlite3_open_v2(destination_path.c_str(), &dst,
+                             SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nullptr);
+        if (rc != SQLITE_OK) {
+            error = dst ? sqlite3_errmsg(dst) : "Cannot create backup database";
+        } else {
+            sqlite3_busy_timeout(src, 5000);
+            auto* backup = sqlite3_backup_init(dst, "main", src, "main");
+            if (!backup) {
+                error = sqlite3_errmsg(dst);
+            } else {
+                rc = sqlite3_backup_step(backup, -1);
+                const int finish = sqlite3_backup_finish(backup);
+                if (rc != SQLITE_DONE) error = sqlite3_errstr(rc);
+                else if (finish != SQLITE_OK) error = sqlite3_errmsg(dst);
+            }
+        }
+    }
+    if (dst) sqlite3_close(dst);
+    if (src) sqlite3_close(src);
+    if (!error.empty()) env->ThrowNew(env->FindClass("java/io/IOException"), error.c_str());
+}
 
 JNIEXPORT jstring JNICALL
 Java_com_comicshelf_app_core_NativeBridge_nativeSettingsGet(JNIEnv* env, jobject, jstring k,
@@ -465,10 +500,7 @@ Java_com_comicshelf_app_core_NativeBridge_nativeAutoSync(JNIEnv* env, jobject, j
             as = g_core.autosync.get();
         }
         as->start();                                     // 慢操作：不持 g_bridge_mtx
-        const bool sup = as->supported();
-        const int n = as->watchers();
-        return from_std(env, sup ? ("实时同步已启用（" + std::to_string(n) + " 个书库）")
-                                 : "服务器不支持实时变更通知（将回退为手动扫描）");
+        return from_std(env, as->status());
     }
     {
         std::lock_guard<std::mutex> al(g_autosync_mtx);
@@ -499,12 +531,8 @@ Java_com_comicshelf_app_core_NativeBridge_nativeAutoSyncStatus(JNIEnv* env, jobj
             if (!as) return from_std(env, "未启用");
         }
     }
-    if (recheck == JNI_TRUE) as->start();                // 慢操作：不持 g_bridge_mtx
-    const int n = as->alive_count();
-    if (n > 0) return from_std(env, "实时同步中（" + std::to_string(n) + " 个书库）");
-    if (as->watchers() > 0)
-        return from_std(env, "服务器不支持实时变更通知：请用“重扫”或在目录上点刷新");
-    return from_std(env, "没有可监视的 SMB 书库");
+    if (recheck == JNI_TRUE) as->recheck();              // 不持 g_bridge_mtx
+    return from_std(env, as->status());
 }
 
 // 列出服务器的共享名（给“添加 SMB 书库”向导）
@@ -654,6 +682,19 @@ Java_com_comicshelf_app_core_NativeBridge_nativeRandomBookId(JNIEnv* env, jobjec
     if (!g_core.lib) return 0;
     return g_core.lib->db().random_book_id(lib_id, to_std(env, search), to_std(env, dir_rel),
                                           recursive == JNI_TRUE, fav_only == JNI_TRUE, read_state, exclude_id);
+}
+
+JNIEXPORT jlong JNICALL
+Java_com_comicshelf_app_core_NativeBridge_nativeNextBookId(JNIEnv* env, jobject, jlong lib_id,
+                                                           jstring search, jint sort, jboolean desc,
+                                                           jstring dir_rel, jboolean recursive,
+                                                           jboolean fav_only, jint read_state,
+                                                           jlong current_id) {
+    std::lock_guard<std::mutex> lk(g_bridge_mtx);
+    if (!g_core.lib) return 0;
+    return g_core.lib->db().next_book_id(lib_id, to_std(env, search), sort_from(sort), desc == JNI_TRUE,
+                                         to_std(env, dir_rel), recursive == JNI_TRUE,
+                                         fav_only == JNI_TRUE, read_state, current_id);
 }
 
 // Object[6]: long[] ids, String[] titles, int[] favorite, int[] readState,

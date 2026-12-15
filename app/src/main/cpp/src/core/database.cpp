@@ -291,7 +291,7 @@ CREATE TABLE IF NOT EXISTS books(
     static const char* kIndexes = R"SQL(
 CREATE INDEX IF NOT EXISTS ix_books_path            ON books(path);
 -- A book is identified per library, so overlapping library roots (e.g. adding
--- both library/comics and library/comics/sub) do not steal each other's rows.
+-- both T:\comics and T:\comics\sub) do not steal each other's rows.
 CREATE UNIQUE INDEX IF NOT EXISTS ux_books_lib_path ON books(lib_id, path);
 CREATE INDEX IF NOT EXISTS ix_books_lib             ON books(lib_id);
 CREATE INDEX IF NOT EXISTS ix_books_lib_id          ON books(lib_id, id);
@@ -722,6 +722,81 @@ int64_t Database::random_book_id(int64_t lib_id, const std::string& search,
     const int64_t id = sqlite3_step(statement) == SQLITE_ROW ? sqlite3_column_int64(statement, 0) : 0;
     sqlite3_finalize(statement);
     return id;
+}
+
+int64_t Database::next_book_id(int64_t lib_id, const std::string& search,
+                               SortKey sort, bool desc,
+                               const std::string& dir_rel, bool recursive,
+                               bool fav_only, int read_state, int64_t current_id) {
+    std::lock_guard<std::recursive_mutex> lock(mtx_);
+    if (!db_ || current_id <= 0) return 0;
+
+    FilterBuild f = make_filter(dir_rel, recursive, search, fav_only, read_state, lib_id);
+    const char* col = sort_column(sort);
+    const int cur_id_idx = f.next_index;
+    const int cur_val_idx = f.next_index + 1;
+
+    std::string sql = std::string("SELECT books.id") + kBookJoin + f.where;
+    bool is_text = (sort == SortKey::Title || sort == SortKey::Path);
+    bool cur_is_null = false;
+    int64_t cur_int = 0;
+    std::string cur_text;
+
+    if (sort == SortKey::Added) {
+        sql += desc ? (" AND books.id<?" + std::to_string(cur_id_idx))
+                    : (" AND books.id>?" + std::to_string(cur_id_idx));
+    } else {
+        std::string cur_sql = std::string("SELECT ") + col + kBookJoin + " WHERE books.id=?1";
+        sqlite3_stmt* cur_st = nullptr;
+        if (sqlite3_prepare_v2(db_, cur_sql.c_str(), -1, &cur_st, nullptr) != SQLITE_OK) return 0;
+        sqlite3_bind_int64(cur_st, 1, current_id);
+        bool found = (sqlite3_step(cur_st) == SQLITE_ROW);
+        if (found) {
+            if (sqlite3_column_type(cur_st, 0) == SQLITE_NULL) {
+                cur_is_null = true;
+            } else if (is_text) {
+                cur_text = column_text(cur_st, 0);
+            } else {
+                cur_int = sqlite3_column_int64(cur_st, 0);
+            }
+        }
+        sqlite3_finalize(cur_st);
+        if (!found) return 0;
+
+        const std::string c(col);
+        const std::string p_id = "?" + std::to_string(cur_id_idx);
+        const std::string p_val = "?" + std::to_string(cur_val_idx);
+        if (cur_is_null) {
+            sql += desc
+                ? (" AND (" + c + " IS NULL AND books.id>" + p_id + ")")
+                : (" AND ((" + c + " IS NULL AND books.id>" + p_id + ") OR " + c + " IS NOT NULL)");
+        } else if (desc) {
+            sql += " AND (" + c + "<" + p_val + " OR (" + c + "=" + p_val + " AND books.id>" + p_id + ")";
+            if (sort == SortKey::LastRead) sql += " OR " + c + " IS NULL";
+            sql += ")";
+        } else {
+            sql += " AND (" + c + ">" + p_val + " OR (" + c + "=" + p_val + " AND books.id>" + p_id + "))";
+        }
+    }
+
+    sql += " ORDER BY ";
+    sql += col;
+    sql += desc ? " DESC" : " ASC";
+    if (sort != SortKey::Added) sql += ", books.id ASC";
+    sql += " LIMIT 1";
+
+    sqlite3_stmt* st = nullptr;
+    if (sqlite3_prepare_v2(db_, sql.c_str(), -1, &st, nullptr) != SQLITE_OK) return 0;
+    int idx = 1;
+    bind_filter(st, f, lib_id, idx);
+    sqlite3_bind_int64(st, cur_id_idx, current_id);
+    if (sort != SortKey::Added && !cur_is_null) {
+        if (is_text) bind_text(st, cur_val_idx, cur_text);
+        else sqlite3_bind_int64(st, cur_val_idx, cur_int);
+    }
+    const int64_t next_id = sqlite3_step(st) == SQLITE_ROW ? sqlite3_column_int64(st, 0) : 0;
+    sqlite3_finalize(st);
+    return next_id;
 }
 
 std::vector<Book> Database::page_books(int64_t lib_id, const std::string& search,

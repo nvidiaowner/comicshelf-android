@@ -30,7 +30,6 @@ import kotlinx.coroutines.withContext
 /** Reader chrome state persisted via config.ini, like the Windows app. */
 data class ReaderPrefs(
     val fit: Int = 0,          // 0 page, 1 width, 2 height, 3 original
-    val rtl: Boolean = false,
     val spread: Boolean = false,
     val bg: Int = 0,           // 0 black, 1 white, 2 gray
     val pageAnim: Boolean = true,   // 翻页动画（全局键 reader_page_anim；缺省=开=现行为）
@@ -77,6 +76,24 @@ class ReaderViewModel : ViewModel() {
             (value.byteCount / 1024).coerceAtLeast(1)
     }
     val trStates = MutableStateFlow<Map<Int, TranslatePageState>>(emptyMap())
+    /** 译文位图缓存变更代际：供页项事件驱动刷新，取代每页 200ms 轮询。 */
+    private val _trCacheVersion = MutableStateFlow(0)
+    val trCacheVersion: StateFlow<Int> = _trCacheVersion.asStateFlow()
+
+    private fun putTranslated(page: Int, bmp: Bitmap) {
+        synchronized(trCache) { trCache.put(page, bmp) }
+        _trCacheVersion.value++
+    }
+
+    private fun removeTranslated(page: Int) {
+        synchronized(trCache) { trCache.remove(page) }
+        _trCacheVersion.value++
+    }
+
+    private fun clearTranslated() {
+        synchronized(trCache) { trCache.evictAll() }
+        _trCacheVersion.value++
+    }
 
     /** backend 可见页渲染的去重（同一页并发触发只渲染一次）。 */
     private val trInflight = HashSet<Int>()
@@ -146,6 +163,7 @@ class ReaderViewModel : ViewModel() {
         viewModelScope.launch(Dispatchers.Default) {
             while (true) {
                 delay(30_000)
+                if (open.value.bookId == 0L && borrowed.isEmpty() && decodeStamps.isEmpty()) continue
                 val resident = residentBytes()
                 if (resident > budgetBytes) {
                     Log.w("Reader", "P-R8 违例: resident=${resident / 1_048_576}MB > " +
@@ -215,13 +233,11 @@ class ReaderViewModel : ViewModel() {
             pageDims.clear()   // 尺寸缓存同样不跨书（P-V7）
             prefs.value = ReaderPrefs(
                 fit = CsSettings.int("reader_fit", 0),
-                rtl = CsSettings.bool("reader_rtl", false),
                 spread = CsSettings.bool("reader_spread", false),
                 bg = CsSettings.int("reader_bg", 0),
                 pageAnim = CsSettings.bool("reader_page_anim", true),
             )
-            // P-V1：方向/连续按册解析（方向缺键回退旧全局 rtl——迁移语义，P-V9）
-            _mode.value = ReaderMode.load(bookId, prefs.value.rtl)
+            _mode.value = ReaderMode.load(bookId)
             // P-S1：切分开关按册读取；EPUB 无页位图，切分无意义。
             val split = !isEpub && CsSettings.bool("reader_split_$bookId", false)
             _splitOn.value = split
@@ -288,7 +304,7 @@ class ReaderViewModel : ViewModel() {
         pollJob?.cancel()
         borrowed.clear()                      // 页位图归组合项所有——离开阅读器即全释放（I1）
         pageDims.clear()
-        synchronized(trCache) { trCache.evictAll() }
+        clearTranslated()
         synchronized(renderBaseCache) { renderBaseCache.clear() }   // v2: 渲染基随书释放
         resetLoadGating()
         open.value = ReaderOpenState()
@@ -326,12 +342,6 @@ class ReaderViewModel : ViewModel() {
     }
 
     // ---------------------------------------------------------------- pages
-
-    fun setScreenHint(width: Int, height: Int) {
-        // v2(PLAN §3.3): 渲染基已切到确定性解码（renderBaseAt，与翻译上传同规则），
-        // 屏幕尺寸不再参与翻译/渲染分辨率口径——此入口保留空转（UI 兼容），
-        // 旧 targetDim=max*2 的屏幕相关口径已废除。
-    }
 
     /** P-R2 借用表查询（语义与旧 pageCache.get 相同：没有就是 null）。 */
     fun pageAt(page: Int): Bitmap? = borrowed[page]?.get()
@@ -386,13 +396,15 @@ class ReaderViewModel : ViewModel() {
     // ---------------------------------------------------------------- continuous scroll
 
     /** 方向切换（P-V7：本册记忆，改即存；锚定 open.page——显示页域两模式同域，无重映射）。 */
-    fun setDir(dir: Int) {
+    fun setDir(dir: Int?) {
         val st = open.value
-        if (st.bookId == 0L || dir !in ReaderMode.DIR_L2R..ReaderMode.DIR_T2B) return
-        if (_mode.value.dir == dir) return
-        CsSettings.setInt("reader_dir_${st.bookId}", dir)
-        CsSettings.save()
-        _mode.value = _mode.value.copy(dir = dir)
+        if (st.bookId == 0L) return
+        val mode = _mode.value
+        val followsDefault = dir == null
+        val effectiveDir = dir ?: ReaderMode.defaultDirection()
+        if (mode.dir == effectiveDir && mode.followsDefaultDirection == followsDefault) return
+        ReaderMode.saveBookDirection(st.bookId, dir)
+        _mode.value = mode.copy(dir = effectiveDir, followsDefaultDirection = followsDefault)
     }
 
     /** 连续滚动开关（全局：任意书改一次，处处生效；锚定 open.page）。 */
@@ -599,7 +611,7 @@ class ReaderViewModel : ViewModel() {
                 } catch (t: Throwable) { null }
                 val result = soft?.let { OnDeviceTranslator.translatePage(st.bookId, page, it) }
                 if (result != null) {
-                    synchronized(trCache) { trCache.put(page, result.bitmap) }
+                    putTranslated(page, result.bitmap)
                     trStates.value = trStates.value + (page to TranslatePageState.READY)
                     Log.i("Reader", "ondevice page $page translated: ${result.timings}")
                 } else {
@@ -627,7 +639,7 @@ class ReaderViewModel : ViewModel() {
                 val base = renderBaseAt(st.bookId, page) ?: return@launch
                 val out = OnDeviceTranslator.renderBackendPage(st.bookId, page, base)
                     ?: return@launch
-                synchronized(trCache) { trCache.put(page, out) }
+                putTranslated(page, out)
                 trStates.value = trStates.value + (page to TranslatePageState.READY)
                 Log.i("Reader", "backend page $page rendered from archive")
             } catch (t: Throwable) {
@@ -665,7 +677,6 @@ class ReaderViewModel : ViewModel() {
     fun setPrefs(p: ReaderPrefs) {
         prefs.value = p
         CsSettings.setInt("reader_fit", p.fit)
-        CsSettings.setBool("reader_rtl", p.rtl)
         CsSettings.setBool("reader_spread", p.spread)
         CsSettings.setInt("reader_bg", p.bg)
         CsSettings.setBool("reader_page_anim", p.pageAnim)
@@ -726,7 +737,7 @@ class ReaderViewModel : ViewModel() {
             val (dims, px) = parseImageBundle(bundle) ?: return@launch
             val bmp = com.comicshelf.app.core.CoverStore.rgbaToBitmap(dims, px)
             if (bmp != null) {
-                synchronized(trCache) { trCache.put(page, bmp) }
+                putTranslated(page, bmp)
                 Log.d("Reader", "translated page $page ${bmp.width}x${bmp.height} ready")
             }
         }
@@ -786,14 +797,14 @@ class ReaderViewModel : ViewModel() {
         if (engineMode() == "backend") {
             // 只重译本页（fresh=1 让服务端绕缓存），**不清整本档案**——整本进度不能丢
             BookTranslateJob.focus(st.bookId, raw, fresh = true)
-            synchronized(trCache) { trCache.remove(raw) }
+            removeTranslated(raw)
             trStates.value = trStates.value + (raw to TranslatePageState.QUEUED)
             return
         }
         viewModelScope.launch(CoreDispatcher) {
             NativeBridge.clearBookArchive(st.bookId)
             NativeBridge.translateRetranslate(raw)
-            synchronized(trCache) { trCache.remove(raw) }
+            removeTranslated(raw)
             if (engineMode() == "ondevice") {
                 trStates.value = trStates.value + (raw to TranslatePageState.NONE)
                 maybeTranslateOnDevice(raw, prefetchOnly = false, force = true)

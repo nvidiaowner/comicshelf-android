@@ -1,5 +1,7 @@
 package com.comicshelf.app.core
 
+import com.comicshelf.app.util.SystemDocument
+
 /**
  * JNI surface of libcomicshelf.so. Every function maps 1:1 to an entry in
  * app/src/main/cpp/jni/bridge.cpp — see there for the exact packing.
@@ -17,6 +19,9 @@ object NativeBridge {
         nativeStart(dataDir, tmpDir)
 
     fun stop() = nativeStop()
+
+    /** SQLite online snapshot: includes committed WAL data without copying a live database file. */
+    fun backupDatabase(source: String, destination: String) = nativeBackupDatabase(source, destination)
 
     // ---- settings ---------------------------------------------------------
     fun settingsGet(key: String, def: String): String = nativeSettingsGet(key, def)
@@ -41,8 +46,15 @@ object NativeBridge {
 
     // ---- 本机翻译模型（内置 llama.cpp / GGUF）-------------------------------
     /** 加载 GGUF（失败返回 false）。同一路径重复调用是幂等的。 */
-    fun llmLocalLoad(path: String, threads: Int = 4, nCtx: Int = 4096): Boolean =
-        nativeLlmLocalLoad(path, threads, nCtx)
+    fun llmLocalLoad(path: String, threads: Int = 4, nCtx: Int = 4096): Boolean = try {
+        SystemDocument.withFile(path) { nativeLlmLocalLoad(it.path, threads, nCtx) }
+    } catch (e: java.io.IOException) {
+        android.util.Log.w("ComicShelf", "无法打开 GGUF", e)
+        false
+    } catch (e: SecurityException) {
+        android.util.Log.w("ComicShelf", "GGUF 读取权限已失效", e)
+        false
+    }
     fun llmLocalUnload() = nativeLlmLocalUnload()
     fun llmLocalLoaded(): Boolean = nativeLlmLocalLoaded()
     /** 诊断：路径/线程/上次耗时与 tok/s */
@@ -90,6 +102,11 @@ object NativeBridge {
     fun randomBookId(libId: Long, search: String, dirRel: String, recursive: Boolean,
                      favOnly: Boolean, readState: Int, excludeId: Long): Long =
         nativeRandomBookId(libId, search, dirRel, recursive, favOnly, readState, excludeId)
+
+    fun nextBookId(libId: Long, search: String, sort: Int, desc: Boolean,
+                   dirRel: String, recursive: Boolean, favOnly: Boolean,
+                   readState: Int, currentId: Long): Long =
+        nativeNextBookId(libId, search, sort, desc, dirRel, recursive, favOnly, readState, currentId)
 
     /** Object[6]: long[] ids, String[] titles, int[] fav, int[] readState, int[] lastPage, int[] pages */
     fun page(libId: Long, search: String, sort: Int, desc: Boolean, offset: Long, limit: Int,
@@ -232,10 +249,6 @@ object NativeBridge {
     fun ocrRecSmall(rgba: IntArray, w: Int, h: Int): ByteArray? = nativeOcrRecSmall(rgba, w, h)
     /** JSON {pre,det,post,rec,total,lines,backend} on the NPU path */
     fun ocrVlTimings(): String = nativeOcrVlTimings()
-    /** JSON {texts:[...]} or {error:...}; OpenAI-compatible chat endpoint */
-    fun llmTranslate(url: String, key: String, model: String, prompt: String,
-                     textsJson: String, glossaryJson: String): String =
-        nativeLlmTranslate(url, key, model, prompt, textsJson, glossaryJson)
     fun saveTextArchive(bookId: Long, page: Int, imgHash: String, pipeline: String,
                         textsJson: String): Boolean =
         nativeSaveTextArchive(bookId, page, imgHash, pipeline, textsJson)
@@ -264,9 +277,6 @@ object NativeBridge {
     private external fun nativeOcrVlPage(px: IntArray, ws: IntArray, hs: IntArray,
                                          caps: IntArray): String
     private external fun nativeOcrVlTimings(): String
-    private external fun nativeLlmTranslate(url: String, key: String, model: String,
-                                            prompt: String, textsJson: String,
-                                            glossaryJson: String): String
     private external fun nativeSaveTextArchive(bookId: Long, page: Int, imgHash: String,
                                                pipeline: String, textsJson: String): Boolean
     private external fun nativeLoadTextArchive(bookId: Long, page: Int): String?
@@ -277,6 +287,7 @@ object NativeBridge {
     // ---- native declarations ------------------------------------------------
     private external fun nativeStart(dataDir: String, tmpDir: String): Boolean
     private external fun nativeStop()
+    private external fun nativeBackupDatabase(source: String, destination: String)
     private external fun nativeSettingsGet(key: String, def: String): String
     private external fun nativeSettingsSet(key: String, value: String)
     private external fun nativeSettingsSave()
@@ -311,6 +322,9 @@ object NativeBridge {
                                      recursive: Boolean, favOnly: Boolean, readState: Int): Long
     private external fun nativeRandomBookId(libId: Long, search: String, dirRel: String,
                                           recursive: Boolean, favOnly: Boolean, readState: Int, excludeId: Long): Long
+    private external fun nativeNextBookId(libId: Long, search: String, sort: Int, desc: Boolean,
+                                        dirRel: String, recursive: Boolean, favOnly: Boolean,
+                                        readState: Int, currentId: Long): Long
     private external fun nativePage(libId: Long, search: String, sort: Int, desc: Boolean,
                                     offset: Long, limit: Int, dirRel: String, recursive: Boolean,
                                     favOnly: Boolean, readState: Int): Array<Any?>?

@@ -25,7 +25,8 @@ from fastapi.responses import JSONResponse
 
 import pipeline
 
-LLAMA_URL = os.environ.get("LLAMA_URL", "http://127.0.0.1:8080")
+LLAMA_URL = os.environ.get("LLAMA_URL", "http://127.0.0.1:8080").rstrip("/")
+LLAMA_MODEL = os.environ.get("LLAMA_MODEL", "").strip()
 PORT = int(os.environ.get("CS_BACKEND_PORT", "8787"))
 
 app = FastAPI(title="cs-backend", version=pipeline.PIPELINE_TAG)
@@ -56,8 +57,11 @@ def _startup():
 def health():
     llm = {"ok": False}
     try:
-        r = requests.get(LLAMA_URL + "/health", timeout=1.5)
+        r = requests.get(LLAMA_URL + ("/v1/models" if LLAMA_MODEL else "/health"), timeout=1.5)
         llm = {"ok": r.status_code == 200, "url": LLAMA_URL}
+        if llm["ok"] and LLAMA_MODEL:
+            available = any(item.get("id") == LLAMA_MODEL for item in r.json().get("data", []))
+            llm = {"ok": available, "url": LLAMA_URL, "model": LLAMA_MODEL}
     except Exception as e:  # noqa: BLE001
         llm = {"ok": False, "url": LLAMA_URL, "error": str(e)[:120]}
     return {
@@ -97,7 +101,7 @@ async def chat(request: Request):
     except Exception:  # noqa: BLE001
         return JSONResponse({"error": "bad json"}, status_code=400)
     payload = {
-        "model": "local",
+        "model": LLAMA_MODEL or "local",
         "messages": [
             {"role": "system", "content": req.get("system", "")},
             {"role": "user", "content": req.get("user", "")},

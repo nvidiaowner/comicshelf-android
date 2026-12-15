@@ -7,6 +7,7 @@
 //   * 删除/改名 → remove_subtree（直接清索引行）
 //   * 服务端不支持 CHANGE_NOTIFY 时优雅降级（记日志，手动/定时全量扫描仍可用）
 #include <condition_variable>
+#include <atomic>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -32,12 +33,10 @@ public:
 
     // (重新)为所有 smb:// 书库建立监视。启动时与“添加 SMB 书库”后调用。
     void start();
+    void recheck();
     void stop();
 
-    // UI 状态：已建立的监视数 / 仍在工作的监视数
-    int watchers() const;
-    int alive_count() const;
-    bool supported() const { return alive_count() > 0; }
+    std::string status() const;
 
 private:
     void on_changes(int64_t lib, const std::string& share_rel_base,
@@ -48,11 +47,12 @@ private:
 
     LibraryManager& lib_;
     mutable std::mutex m_;
-    std::unordered_map<std::string, std::shared_ptr<vfs::SmbWatcher>> watchers_; // key: host|share
+    std::unordered_map<int64_t, std::shared_ptr<vfs::SmbWatcher>> watchers_;
+    int unavailable_ = 0;
     // 待办：lib → 需要刷新/删除的库内相对路径
     std::unordered_map<int64_t, std::unordered_set<std::string>> dirty_;
     std::unordered_map<int64_t, std::unordered_set<std::string>> gone_;
-    bool stop_ = false;
+    std::atomic<bool> stop_{false};
     std::thread th_;
     std::condition_variable cv_;
 };

@@ -252,6 +252,16 @@ class EhTagViewModel : ViewModel() {
         }
     }
 
+    /** 返回当前标签结果集中排在 [bookId] 之后的下一本（S Pen 末页切书用）。 */
+    suspend fun nextBookAfter(bookId: Long): Pair<Long, String>? {
+        val r = result ?: return null
+        val idx = r.books.indexOfFirst { it.bookId == bookId }
+        if (idx < 0 || idx + 1 >= r.books.size) return null
+        val q = EhEngine.tagQuery() ?: return null
+        val next = q.page(r, idx + 1, 1).rows.firstOrNull() ?: return null
+        return next.id to next.title
+    }
+
     /** 数据包变化（导入/卸载）后调用 */
     fun onDataChanged() {
         activated = false

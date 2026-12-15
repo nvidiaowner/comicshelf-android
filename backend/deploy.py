@@ -55,11 +55,17 @@ TORCH_MIRRORS = ("https://mirrors.aliyun.com/pytorch-wheels",
                  "https://mirror.sjtu.edu.cn/pytorch-wheels")
 
 DEFAULTS = {
+    "CS_BACKEND_HOST": "0.0.0.0",
     "CS_BACKEND_PORT": "8787",
+    "CS_BACKEND_PYTHON": "",   # 空=部署目录的 venv；也可指定已有 GPU Python 环境
     "LLAMA_PORT": "8080",
     "LLAMA_URL": "",           # 空=本机托管 llama; 填外部端点则跳过本地 llama 启动
+    "LLAMA_MODEL": "",         # 外部服务的 /v1/models 所公开的模型名；空=保持旧行为
     "CS_OCR_DEVICE": "",       # 空=自动探测 CUDA > MPS > CPU
     "CS_MODELS_DIR": "",       # 空=./models
+    "CUDA_VISIBLE_DEVICES": "",
+    "PYTORCH_CUDA_ALLOC_CONF": "",
+    "HF_HOME": "",
     "CS_LLAMA_BIN": "",        # 空=自动(PATH -> ./bin/ -> llama-cpp-python)
     "CS_LLAMA_CACHE_MB": "1024",  # llama-server prompt cache 上限(MiB); 新版默认 8192 太占内存
     "HF_ENDPOINT": "",         # 空=自动探测(官方不通时走 hf-mirror.com); 也可显式指定
@@ -588,14 +594,38 @@ def start_llama(cfg: dict) -> str:
 
 # ---------------------------------------------------------------------- start
 
+def backend_health_url(cfg: dict) -> str:
+    host = cfg["CS_BACKEND_HOST"]
+    if host == "0.0.0.0":
+        host = "127.0.0.1"
+    return f"http://{host}:{cfg['CS_BACKEND_PORT']}/health"
+
+
+def backend_python(cfg: dict) -> Path:
+    return Path(cfg["CS_BACKEND_PYTHON"]).expanduser() if cfg["CS_BACKEND_PYTHON"] else PY_EXE
+
+
+def backend_env(cfg: dict) -> dict:
+    env = os.environ.copy()
+    env["PYTORCH_ENABLE_MPS_FALLBACK"] = "1"
+    for k in ("CS_OCR_DEVICE", "CS_MODELS_DIR", "CUDA_VISIBLE_DEVICES", "PYTORCH_CUDA_ALLOC_CONF", "HF_HOME"):
+        if cfg[k]:
+            env[k] = cfg[k]
+    return env
+
+
 def cmd_start(args) -> None:
-    if not PY_EXE.is_file():
-        die("venv 不存在: 先运行  python deploy.py setup")
-    write_default_config()
     cfg = load_config()
+    python = backend_python(cfg)
+    if not python.is_file():
+        die(f"CS_BACKEND_PYTHON 不存在: {python}" if cfg["CS_BACKEND_PYTHON"]
+            else "venv 不存在: 先运行  python deploy.py setup")
+    write_default_config()
     if args.port:
         cfg["CS_BACKEND_PORT"] = str(args.port)
     port = int(cfg["CS_BACKEND_PORT"])
+    host = cfg["CS_BACKEND_HOST"]
+    health_url = backend_health_url(cfg)
     missing = models_missing(cfg)
     if missing and not cfg["LLAMA_URL"]:
         die("模型缺失: " + ", ".join(missing) + "\n  运行: python deploy.py fetch-models")
@@ -604,29 +634,25 @@ def cmd_start(args) -> None:
 
     pid = read_pid("server")
     if pid and pid_alive(pid):
-        info(f"cs-backend 已在运行 (pid={pid}) -> http://127.0.0.1:{port}")
+        info(f"cs-backend 已在运行 (pid={pid}) -> {health_url}")
     else:
         if port_busy(port):
             warn(f"端口 {port} 已被占用(可能是早期 run.sh 起的进程): 先 python deploy.py stop")
-        env = os.environ.copy()
-        env["PYTORCH_ENABLE_MPS_FALLBACK"] = "1"     # MPS 未实现算子回退 CPU(而非报错)
+        env = backend_env(cfg)
         env["LLAMA_URL"] = llama_url
-        if cfg["CS_OCR_DEVICE"]:
-            env["CS_OCR_DEVICE"] = cfg["CS_OCR_DEVICE"]
-        if cfg["CS_MODELS_DIR"]:
-            env["CS_MODELS_DIR"] = cfg["CS_MODELS_DIR"]
-        cmd = [str(PY_EXE), "-m", "uvicorn", "server:app", "--host", "0.0.0.0", "--port", str(port)]
-        info(f"启动 cs-backend :{port} (OCR 设备={cfg['CS_OCR_DEVICE'] or '自动'})")
+        env["LLAMA_MODEL"] = cfg["LLAMA_MODEL"]
+        cmd = [str(python), "-X", "utf8", "-m", "uvicorn", "server:app", "--host", host, "--port", str(port)]
+        info(f"启动 cs-backend {host}:{port} (OCR 设备={cfg['CS_OCR_DEVICE'] or '自动'})")
         spawn("server", cmd, env, "server.log")
-        wait_health(f"http://127.0.0.1:{port}/health", 60, "cs-backend(HTTP)")
+        wait_health(health_url, 60, "cs-backend(HTTP)")
 
-    st, body = http_get(f"http://127.0.0.1:{port}/health", 5.0)
+    st, body = http_get(health_url, 5.0)
     if st != 200:
         warn("健康检查未通过, 看日志: python deploy.py logs")
     else:
         info("health: " + body[:400])
     print()
-    for ip in lan_ips():
+    for ip in (lan_ips() if host == "0.0.0.0" else [host]):
         info(f"手机 App 后端地址: http://{ip}:{port}  (设置 -> 翻译 -> 后端)")
     info("OCR 首次加载约 5~20s, 期间 /ocr_page 返回 503 属正常; 查看: python deploy.py logs server")
 
@@ -646,10 +672,9 @@ def cmd_restart(args) -> None:
 
 def cmd_status(args) -> None:
     cfg = load_config()
-    port = int(cfg["CS_BACKEND_PORT"])
     lp = int(cfg["LLAMA_PORT"])
     for name, label, url in (("llama", "llama-server", f"http://127.0.0.1:{lp}/health"),
-                             ("server", "cs-backend", f"http://127.0.0.1:{port}/health")):
+                             ("server", "cs-backend", backend_health_url(cfg))):
         pid = read_pid(name)
         alive = bool(pid) and pid_alive(pid)
         st, body = http_get(url, 3.0)
@@ -704,10 +729,12 @@ def cmd_doctor(args) -> None:
         tag = "cu126" if accel_now == "cuda" else "cpu"
         print(f"  torch 轮子源: {pick_torch_index(tag)}")
 
-    print("== venv ==")
-    if PY_EXE.is_file():
-        ver = subprocess.run([str(PY_EXE), "-c", "import sys;print(sys.version.split()[0])"],
-                             capture_output=True, text=True).stdout.strip()
+    print("== OCR Python 环境 ==")
+    python = backend_python(cfg)
+    env = backend_env(cfg)
+    if python.is_file():
+        ver = subprocess.run([str(python), "-c", "import sys;print(sys.version.split()[0])"],
+                             env=env, capture_output=True, text=True).stdout.strip()
         print(f"  Python: {ver}")
         probe = (
             "import json;import torch;"
@@ -715,15 +742,16 @@ def cmd_doctor(args) -> None:
             "'cuda':torch.cuda.is_available(),"
             "'mps':bool(getattr(torch.backends,'mps',None) and torch.backends.mps.is_available())}))"
         )
-        r = subprocess.run([str(PY_EXE), "-c", probe], capture_output=True, text=True)
+        r = subprocess.run([str(python), "-c", probe], env=env, capture_output=True, text=True)
         print(f"  torch: {r.stdout.strip() or r.stderr.strip()[:120]}")
-        r = subprocess.run([str(PY_EXE), "-c",
+        r = subprocess.run([str(python), "-c",
                             "import transformers,onnxruntime as o,cv2;"
                             "print(transformers.__version__, '| ort:', o.get_available_providers(), '| cv2', cv2.__version__)"],
-                           capture_output=True, text=True)
+                           env=env, capture_output=True, text=True)
         print(f"  依赖: {r.stdout.strip() or r.stderr.strip()[:200]}")
     else:
-        print("  venv 不存在 -> python deploy.py setup")
+        print(f"  未找到 CS_BACKEND_PYTHON: {python}" if cfg["CS_BACKEND_PYTHON"]
+              else "  venv 不存在 -> python deploy.py setup")
 
     print("== 模型 ==")
     md = models_dir(cfg)
@@ -757,7 +785,7 @@ def cmd_doctor(args) -> None:
         if port_busy(p):
             print(f"  端口 {p}: 监听中")
 
-    if getattr(args, "full", False):
+    if getattr(args, "full", False) and python.is_file():
         print("== 管线自测(--full: 合成图 detect+OCR, 首次会加载模型) ==")
         code = (
             "import json,numpy as np,cv2,pipeline,time;"
@@ -769,17 +797,22 @@ def cmd_doctor(args) -> None:
             "print(json.dumps({'device':p.ocr.device,'det+ocr_ms':round((time.time()-t)*1000,1),"
             "'boxes':len(ent['boxes']),'texts':[t for t in ent['texts'] if t][:3]}))"
         )
-        r = subprocess.run([str(PY_EXE), "-c", code], cwd=str(ROOT), capture_output=True, text=True)
+        r = subprocess.run([str(python), "-c", code], cwd=str(ROOT), env=env,
+                           capture_output=True, text=True)
         print("  " + (r.stdout.strip() or r.stderr.strip()[-400:]))
 
 
 # -------------------------------------------------------------------- 一键 up
 
 def cmd_up(args) -> None:
+    cfg = load_config()
+    if cfg["CS_BACKEND_PYTHON"]:
+        cmd_start(args)
+        return
     need_setup = not PY_EXE.is_file()
     if not need_setup:
-        miss = models_missing(load_config())
-        if miss and not load_config()["LLAMA_URL"]:
+        miss = models_missing(cfg)
+        if miss and not cfg["LLAMA_URL"]:
             info(f"模型缺失({', '.join(miss)}), 先执行 setup")
             need_setup = True
     if need_setup:

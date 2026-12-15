@@ -16,27 +16,43 @@ AutoSync::AutoSync(LibraryManager& lib) : lib_(lib) {}
 
 AutoSync::~AutoSync() { stop(); }
 
-int AutoSync::watchers() const {
+std::string AutoSync::status() const {
     std::lock_guard<std::mutex> g(m_);
-    return (int)watchers_.size();
-}
-
-int AutoSync::alive_count() const {
-    std::lock_guard<std::mutex> g(m_);
-    int n = 0;
-    for (const auto& kv : watchers_)
-        if (kv.second->alive()) ++n;
-    return n;
+    if (watchers_.empty() && unavailable_ == 0) return "尚未添加 SMB 书库";
+    int watching = 0, connecting = 0, retrying = 0, unsupported = 0;
+    for (const auto& [id, watcher] : watchers_) {
+        switch (watcher->state()) {
+            case vfs::SmbWatchState::Watching: ++watching; break;
+            case vfs::SmbWatchState::Connecting: ++connecting; break;
+            case vfs::SmbWatchState::Retrying: ++retrying; break;
+            case vfs::SmbWatchState::Unsupported: ++unsupported; break;
+        }
+    }
+    std::string text;
+    const auto append = [&](int n, const char* label) {
+        if (n <= 0) return;
+        if (!text.empty()) text += "\n";
+        text += std::string(label) + "（" + std::to_string(n) + " 个书库）";
+    };
+    append(watching, "实时同步中");
+    append(connecting, "正在连接");
+    append(retrying, "连接或订阅失败，正在重试");
+    append(unsupported, "服务器不支持实时变更通知");
+    append(unavailable_, "无法启用实时同步");
+    return text;
 }
 
 void AutoSync::stop() {
+    decltype(watchers_) old;
     {
         std::lock_guard<std::mutex> g(m_);
         stop_ = true;
-        for (auto& kv : watchers_) kv.second->stop();
-        watchers_.clear();
+        old.swap(watchers_);
+        unavailable_ = 0;
     }
     cv_.notify_all();
+    // 监视线程可能正在回调并等待 m_；join 时不能持有 m_。
+    for (auto& [id, watcher] : old) watcher->stop();
     if (th_.joinable()) th_.join();
     stop_ = false;
 }
@@ -61,13 +77,13 @@ void AutoSync::start() {
         std::string err;
         if (!vfs::smb_path_config(l.root, &w.cfg, &w.sub, &err)) {
             log_warn("autosync: " + l.root + ": " + err);
+            std::lock_guard<std::mutex> g(m_);
+            ++unavailable_;
             continue;
         }
         wants.push_back(std::move(w));
     }
     if (wants.empty()) return;
-
-    th_ = std::thread([this] { worker_loop(); });
 
     for (const auto& w : wants) {
         auto cb = [this, id = w.id, sub = w.sub](const std::vector<vfs::SmbChange>& evs) {
@@ -79,20 +95,34 @@ void AutoSync::start() {
         std::string err;
         auto watcher = vfs::make_smb_watcher(w.cfg, w.sub, std::move(cb), &err);
         if (!watcher) {
-            log_warn("autosync: 无法监视 " + w.root + ": " + err +
-                     "（该服务器可能不支持 CHANGE_NOTIFY，回退为手动/定时全量扫描）");
+            log_warn("autosync: 无法监视 " + w.root + ": " + err);
+            std::lock_guard<std::mutex> g(m_);
+            ++unavailable_;
             continue;
         }
         {
             std::lock_guard<std::mutex> g(m_);
-            watchers_[w.cfg.host + "|" + w.cfg.share + "|" + std::to_string(w.id)] = watcher;
+            watchers_[w.id] = std::move(watcher);
         }
-        log_info("autosync: 已监视 " + w.root);
     }
-    if (watchers() == 0) {
-        log_warn("autosync: 没有任何库进入实时同步");
-        stop();
+    if (!watchers_.empty()) th_ = std::thread([this] { worker_loop(); });
+}
+
+void AutoSync::recheck() {
+    // 健康监视不要断开重连；检查书库列表有无变动，再唤醒需要重试的监视。
+    const auto libs = lib_.libraries();
+    size_t smb_count = 0;
+    bool changed = false;
+    for (const auto& lib : libs) {
+        if (!vfs::is_smb_path(lib.root)) continue;
+        ++smb_count;
+        if (watchers_.find(lib.id) == watchers_.end()) changed = true;
     }
+    if (changed || smb_count != watchers_.size()) {
+        start();
+        return;
+    }
+    for (auto& [id, watcher] : watchers_) watcher->recheck();
 }
 
 void AutoSync::on_changes(int64_t lib, const std::string& base,

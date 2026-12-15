@@ -1,7 +1,9 @@
 package com.comicshelf.app.util
 
+import android.content.Intent
 import android.net.Uri
 import android.provider.DocumentsContract
+import android.provider.OpenableColumns
 import android.system.Os
 import android.system.OsConstants
 import java.io.File
@@ -10,6 +12,13 @@ import java.io.IOException
 /** SAF selections for native consumers that need a seekable file or an actual local directory. */
 internal object SystemDocument {
     private val resolver get() = AppContextHolder.app.contentResolver
+
+    fun displayName(uri: Uri): String? =
+        resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use {
+            if (it.moveToFirst()) it.getString(0) else null
+        }
+
+    fun persistRead(uri: Uri) = resolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
 
     fun isDocument(location: String) = location.startsWith("content://")
 

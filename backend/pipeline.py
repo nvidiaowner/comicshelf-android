@@ -235,8 +235,7 @@ class Ocr:
         import torch
         from transformers import AutoModelForCausalLM, AutoProcessor
         if self.device == "cuda" and not torch.cuda.is_available():
-            print("[pipeline] CUDA 不可用, OCR 回退 CPU", flush=True)
-            self.device = "cpu"
+            raise RuntimeError("已指定 CUDA 识字，但当前 Python 环境的 CUDA 不可用")
         mps = getattr(torch.backends, "mps", None)
         if self.device == "mps" and (mps is None or not mps.is_available()):
             print("[pipeline] MPS 不可用, OCR 回退 CPU", flush=True)

@@ -33,6 +33,7 @@ object OnnxOcr {
     private const val REC_W = 320
     private const val REC_T = 40
     private const val REC_C = 18385
+    private val assetNames = listOf("ocr_det.onnx", "ocr_rec.onnx", "ppocrv5_dict.txt")
 
     data class Box(val x0: Float, val y0: Float, val x1: Float, val y1: Float, val score: Float)
 
@@ -49,6 +50,11 @@ object OnnxOcr {
     // reusable scratch
     private val detBuf = FloatArray(3 * DET * DET)
 
+    internal fun hasBundledModels(): Boolean = runCatching {
+        val assets = AppContextHolder.app.assets.list("qnn") ?: return@runCatching false
+        assetNames.all { it in assets }
+    }.getOrDefault(false)
+
     /** Stages the models out of the assets and creates the sessions. */
     fun init(): Boolean {
         if (ready) return true
@@ -56,7 +62,7 @@ object OnnxOcr {
         val dir = File(ctx.filesDir, "ort_models")
         if (!dir.isDirectory && !dir.mkdirs()) return false
         try {
-            for (n in listOf("ocr_det.onnx", "ocr_rec.onnx", "ppocrv5_dict.txt")) {
+            for (n in assetNames) {
                 val out = File(dir, n)
                 val asset = ctx.assets.open("qnn/$n")
                 val want = asset.available().toLong()

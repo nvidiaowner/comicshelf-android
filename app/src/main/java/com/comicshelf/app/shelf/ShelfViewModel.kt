@@ -165,14 +165,28 @@ class ShelfViewModel : ViewModel() {
     val notice: StateFlow<String?> = _notice.asStateFlow()
     fun consumeNotice() { _notice.value = null }
 
+    private suspend fun resolveBookTitle(id: Long): Pair<Long, String>? {
+        if (id == 0L) return null
+        val fileName = withContext(CoreDispatcher) { NativeBridge.bookFileName(id) }
+        val titles = withContext(PageDispatcher) { EhShelfTitles.lookup(mapOf(id to fileName)) }
+        return id to EhDisplayTitle.resolve(fileName, titles[id])
+    }
+
     suspend fun randomBook(scope: ShelfQuery, excludeId: Long): Pair<Long, String>? {
-        val book = withContext(CoreDispatcher) {
-            val id = NativeBridge.randomBookId(scope.libId, scope.search, scope.dirRel, scope.recursive,
-                                               scope.favOnly, scope.readState, excludeId)
-            if (id == 0L) null else id to NativeBridge.bookFileName(id)
-        } ?: return null
-        val titles = withContext(PageDispatcher) { EhShelfTitles.lookup(mapOf(book.first to book.second)) }
-        return book.first to EhDisplayTitle.resolve(book.second, titles[book.first])
+        val id = withContext(CoreDispatcher) {
+            NativeBridge.randomBookId(scope.libId, scope.search, scope.dirRel, scope.recursive,
+                                      scope.favOnly, scope.readState, excludeId)
+        }
+        return resolveBookTitle(id)
+    }
+
+    suspend fun nextBook(scope: ShelfQuery, currentId: Long): Pair<Long, String>? {
+        val id = withContext(CoreDispatcher) {
+            NativeBridge.nextBookId(scope.libId, scope.search, scope.sort.key, scope.desc,
+                                    scope.dirRel, scope.recursive, scope.favOnly,
+                                    scope.readState, currentId)
+        }
+        return resolveBookTitle(id)
     }
 
     /** L3：最近一次「添加书库」的库 id——首扫完成时用于判断是否 0 本（跨线程读写）。 */
@@ -291,6 +305,34 @@ class ShelfViewModel : ViewModel() {
         queryVersion.value++
     }
 
+    /** 原子跳转到指定目录（用于随机阅读“查看同系列”），只触发一次分页刷新。 */
+    fun showFolder(libId: Long, dirRel: String) {
+        leaveHistoryRestoring()
+        query.value = query.value.copy(
+            libId = if (libId > 0L) libId else query.value.libId,
+            dirRel = dirRel,
+            search = "",
+            favOnly = false,
+            readState = -1,
+            recursive = false,
+        )
+        queryVersion.value++
+    }
+
+    /** 原子跳转到搜索结果（用于“查看同系列/同作者”无 EH 标签时的兜底），只触发一次分页刷新。 */
+    fun showSearch(libId: Long, search: String) {
+        leaveHistoryRestoring()
+        query.value = query.value.copy(
+            libId = if (libId > 0L) libId else query.value.libId,
+            dirRel = "",
+            search = search,
+            favOnly = false,
+            readState = -1,
+            recursive = true,
+        )
+        queryVersion.value++
+    }
+
     // ---- v0.5.3 浏览历史（进入即快照、退出即原样还原；任何其它参数变更自动退出）----
     // 修复（docs/BROWSE_HISTORY_FIX_PLAN.md）：原 P-H6 伪代码只在 setter 里清 history 标志、
     // 未还原 setHistory 覆盖的哨兵字段（readState=-2 / sort=LAST_READ）→ 点书库后"只读过的"过滤
@@ -389,7 +431,7 @@ class ShelfViewModel : ViewModel() {
         val id = withContext(CoreDispatcher) { NativeBridge.addLibrary(root, scan = true) }
         if (id <= 0) return "书库写入失败"
         // 新库也要纳入实时同步（重新为所有 SMB 库建立监视）
-        withContext(CoreDispatcher) { runCatching { NativeBridge.autoSync(true) } }
+        withContext(PageDispatcher) { runCatching { NativeBridge.autoSync(true) } }
         refreshLibraries()
         setLibrary(id)
         return ""

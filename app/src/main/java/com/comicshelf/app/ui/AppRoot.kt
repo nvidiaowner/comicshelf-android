@@ -2,12 +2,19 @@ package com.comicshelf.app.ui
 
 import android.os.Environment
 import android.widget.Toast
-import androidx.compose.animation.slideInVertically
-import androidx.compose.animation.slideOutVertically
+import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
@@ -15,7 +22,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
-import androidx.activity.compose.BackHandler
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.comicshelf.app.core.CsSettings
@@ -23,14 +30,20 @@ import com.comicshelf.app.ehmeta.EhEngine
 import com.comicshelf.app.ehmeta.EhPhase
 import com.comicshelf.app.ehmeta.EhTagScreen
 import com.comicshelf.app.ehmeta.EhTagViewModel
+import com.comicshelf.app.reader.ReaderPageKeys
 import com.comicshelf.app.reader.ReaderScreen
 import com.comicshelf.app.reader.ReaderViewModel
+import com.comicshelf.app.reader.RelatedTarget
+import com.comicshelf.app.reader.SETTING_READER_STATUS_BAR
+import com.comicshelf.app.reader.loadBookRelatedTargets
+import com.comicshelf.app.settings.AppOrientation
 import com.comicshelf.app.settings.SettingsScreen
-import com.comicshelf.app.shelf.ShelfScreen
-import com.comicshelf.app.shelf.ShelfViewModel
 import com.comicshelf.app.shelf.BookDetailsScreen
 import com.comicshelf.app.shelf.ShelfQuery
+import com.comicshelf.app.shelf.ShelfScreen
+import com.comicshelf.app.shelf.ShelfViewModel
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 sealed class Screen {
@@ -42,10 +55,18 @@ sealed class Screen {
     data class Details(val bookId: Long, val title: String, val returnTo: Screen) : Screen()
 }
 
+private data class RelatedChooserState(
+    val title: String,
+    val sourceReader: Screen.Reader,
+    val targets: List<RelatedTarget>,
+)
+
 @Composable
 internal fun AppRoot(
     onOpenAllFilesAccess: () -> Unit,
+    onOrientationChanged: (AppOrientation) -> Unit,
     onReaderFullscreenChanged: (Boolean) -> Unit,
+    readerPageKeys: ReaderPageKeys,
 ) {
     var screen by remember { mutableStateOf<Screen>(Screen.Shelf) }
     var fullscreenReading by remember { mutableStateOf(CsSettings.bool("reader_fullscreen", true)) }
@@ -54,7 +75,13 @@ internal fun AppRoot(
         CsSettings.save()
         fullscreenReading = it
     }
-    androidx.compose.runtime.LaunchedEffect(screen is Screen.Reader, fullscreenReading) {
+    var showReaderStatus by remember { mutableStateOf(CsSettings.bool(SETTING_READER_STATUS_BAR, false)) }
+    val setShowReaderStatus: (Boolean) -> Unit = {
+        CsSettings.setBool(SETTING_READER_STATUS_BAR, it)
+        CsSettings.save()
+        showReaderStatus = it
+    }
+    LaunchedEffect(screen is Screen.Reader, fullscreenReading) {
         onReaderFullscreenChanged(screen is Screen.Reader && fullscreenReading)
     }
     // 阅读器返回打开它的页面（书架、详情或标签结果）。
@@ -66,11 +93,21 @@ internal fun AppRoot(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var randomQuery by remember { mutableStateOf<ShelfQuery?>(null) }
-    var randomBusy by remember { mutableStateOf(false) }
+    var bookSwitchBusy by remember { mutableStateOf(false) }
+    var relatedBusy by remember { mutableStateOf(false) }
+    var relatedChooser by remember { mutableStateOf<RelatedChooserState?>(null) }
+
+    fun closeCurrentBookForSwitch() {
+        val previous = readerVm.open.value.bookId
+        if (previous != 0L) {
+            readerVm.closeBook()
+            shelfVm.refreshAfterRead(previous)
+        }
+    }
 
     fun openRandom(query: ShelfQuery, excludeId: Long) {
-        if (randomBusy) return
-        randomBusy = true
+        if (bookSwitchBusy) return
+        bookSwitchBusy = true
         randomQuery = query
         if (excludeId == 0L) readerOrigin = Screen.Shelf
         scope.launch {
@@ -79,13 +116,13 @@ internal fun AppRoot(
                 if (randomQuery != query) return@launch
                 if (next == null) {
                     if (excludeId == 0L) randomQuery = null
-                    Toast.makeText(context, if (excludeId == 0L) "当前范围没有漫画" else "当前范围没有其他漫画", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(
+                        context,
+                        if (excludeId == 0L) "当前范围没有漫画" else "当前范围没有其他漫画",
+                        Toast.LENGTH_SHORT,
+                    ).show()
                 } else {
-                    val previous = readerVm.open.value.bookId
-                    if (previous != 0L) {
-                        readerVm.closeBook()
-                        shelfVm.refreshAfterRead(previous)
-                    }
+                    closeCurrentBookForSwitch()
                     screen = Screen.Reader(next.first, next.second, false)
                 }
             } catch (e: CancellationException) {
@@ -93,29 +130,122 @@ internal fun AppRoot(
             } catch (e: Exception) {
                 Toast.makeText(context, "随机阅读失败：${e.message}", Toast.LENGTH_LONG).show()
             } finally {
-                randomBusy = false
+                bookSwitchBusy = false
+            }
+        }
+    }
+
+    fun openNextBook(currentReader: Screen.Reader) {
+        val activeRandom = randomQuery
+        if (activeRandom != null) {
+            openRandom(activeRandom, currentReader.bookId)
+            return
+        }
+        if (bookSwitchBusy) return
+        bookSwitchBusy = true
+        val origin = readerOrigin
+        val fromEhTags = origin is Screen.EhTags || (origin as? Screen.Details)?.returnTo is Screen.EhTags
+        val querySnapshot = shelfVm.query.value
+        scope.launch {
+            try {
+                val next = if (fromEhTags) {
+                    ehTagVm.nextBookAfter(currentReader.bookId)
+                } else {
+                    shelfVm.nextBook(querySnapshot, currentReader.bookId)
+                }
+                if (screen != currentReader) return@launch
+                if (next == null) {
+                    Toast.makeText(context, "已经是最后一本", Toast.LENGTH_SHORT).show()
+                } else {
+                    closeCurrentBookForSwitch()
+                    if (fromEhTags) ehTagVm.refreshLoadedRows()
+                    if (origin is Screen.Details) {
+                        readerOrigin = origin.copy(bookId = next.first, title = next.second)
+                    }
+                    screen = Screen.Reader(next.first, next.second, false)
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Toast.makeText(context, "切换下一本失败：${e.message}", Toast.LENGTH_SHORT).show()
+            } finally {
+                bookSwitchBusy = false
+            }
+        }
+    }
+
+    fun navigateToRelated(target: RelatedTarget, sourceReader: Screen.Reader) {
+        relatedChooser = null
+        closeCurrentBookForSwitch()
+        when (target) {
+            is RelatedTarget.EhTag -> {
+                ehTagVm.searchTag(target.tag)
+                screen = Screen.EhTags(target.tag.rid, target.tag.nameZh ?: target.tag.name, sourceReader)
+            }
+            is RelatedTarget.ShelfFolder -> {
+                randomQuery = null
+                shelfVm.showFolder(target.libId, target.dirRel)
+                screen = Screen.Shelf
+            }
+            is RelatedTarget.ShelfSearch -> {
+                randomQuery = null
+                shelfVm.showSearch(target.libId, target.query)
+                screen = Screen.Shelf
+            }
+        }
+    }
+
+    fun openRelatedFromRandom(sourceReader: Screen.Reader, wantSeries: Boolean) {
+        if (relatedBusy || bookSwitchBusy) return
+        relatedBusy = true
+        scope.launch {
+            try {
+                val targets = loadBookRelatedTargets(
+                    bookId = sourceReader.bookId,
+                    title = sourceReader.title,
+                    libraries = shelfVm.libraries.value,
+                    fallbackLibId = randomQuery?.libId ?: shelfVm.query.value.libId,
+                )
+                if (screen != sourceReader) return@launch
+                val list = if (wantSeries) targets.series else targets.authors
+                when {
+                    list.isEmpty() -> Toast.makeText(
+                        context,
+                        if (wantSeries) "未找到同系列漫画" else "未找到同作者信息",
+                        Toast.LENGTH_SHORT,
+                    ).show()
+                    list.size == 1 -> navigateToRelated(list[0], sourceReader)
+                    else -> relatedChooser = RelatedChooserState(
+                        title = if (wantSeries) "查看同系列" else "查看同作者",
+                        sourceReader = sourceReader,
+                        targets = list,
+                    )
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Toast.makeText(context, "查询失败：${e.message}", Toast.LENGTH_SHORT).show()
+            } finally {
+                relatedBusy = false
             }
         }
     }
 
     // S2：E-Hentai 入口可见性（仅数据就绪时出现；刷新一次取磁盘状态）
     val ehPhase by EhEngine.phase.collectAsState()
-    androidx.compose.runtime.LaunchedEffect(Unit) {
+    LaunchedEffect(Unit) {
         EhEngine.refresh()
         EhEngine.ensureUpToDate()
     }
     val ehReady = ehPhase is EhPhase.Ready || ehPhase is EhPhase.Matching
 
-    // 系统返回键（手势/三键）与界面返回按钮走同一条路径（此前系统返回无人处理，
-    // 阅读器/设置里按返回会直接退到桌面）。书架主屏不拦截：保持"退出应用"的默认行为。
+    // 系统返回键（手势/三键）与界面返回按钮走同一条路径。书架主屏不拦截：保持"退出应用"的默认行为。
     val closeReader: () -> Unit = {
         randomQuery = null
-        // closeBook 末尾会重置 open；先捕获当前书 id（失败/未打开=0）
+        relatedChooser = null
         val st = readerVm.open.value
         readerVm.closeBook()
-        // 刷新阅读徽标/页数；普通查询只 patch 这一本，不重建 Pager
         shelfVm.refreshAfterRead(st.bookId)
-        // 来源是标签检索页时：等量刷新其已加载行的阅读徽标（滚动位/模式由该页 VM 状态保持）
         if (readerOrigin is Screen.EhTags || (readerOrigin as? Screen.Details)?.returnTo is Screen.EhTags) {
             ehTagVm.refreshLoadedRows()
         }
@@ -129,30 +259,21 @@ internal fun AppRoot(
     BackHandler(enabled = tagScreen != null) { tagScreen?.let { screen = it.returnTo } }
     BackHandler(enabled = detailsScreen != null) { detailsScreen?.let { screen = it.returnTo } }
 
-    val hasAllFiles = remember {
-        mutableStateOf(Environment.isExternalStorageManager())
-    }
-    androidx.compose.runtime.LaunchedEffect(Unit) {
-        while (true) {
+    val hasAllFiles = remember { mutableStateOf(Environment.isExternalStorageManager()) }
+    // 仅在尚未授权时低频轮询；已授权即停止协程，避免常驻空转。
+    LaunchedEffect(hasAllFiles.value) {
+        while (!hasAllFiles.value) {
+            delay(1500)
             hasAllFiles.value = Environment.isExternalStorageManager()
-            kotlinx.coroutines.delay(2000)
         }
     }
 
     val current = screen
-    androidx.compose.animation.AnimatedContent(
+    AnimatedContent(
         current,
-        // Switching random books replaces the reader instead of composing two page decoders during a fade.
+        // Switching books replaces the reader instead of composing two page decoders during a fade.
         contentKey = { if (it is Screen.Reader) "reader" else it },
-        transitionSpec = {
-            if (targetState is Screen.Reader) {
-                (fadeIn(androidx.compose.animation.core.tween(180))) togetherWith
-                    (fadeOut(androidx.compose.animation.core.tween(180)))
-            } else {
-                (fadeIn(androidx.compose.animation.core.tween(180))) togetherWith
-                    (fadeOut(androidx.compose.animation.core.tween(180)))
-            }
-        },
+        transitionSpec = { fadeIn(tween(180)) togetherWith fadeOut(tween(180)) },
         label = "screen",
     ) { s ->
         when (s) {
@@ -168,12 +289,10 @@ internal fun AppRoot(
                 },
                 onBookDetails = { id, title -> randomQuery = null; screen = Screen.Details(id, title, Screen.Shelf) },
                 onRandomRead = { openRandom(shelfVm.query.value, 0L) },
-                randomBusy = randomBusy,
+                randomBusy = bookSwitchBusy,
                 onOpenEhTags = if (ehReady) {
                     { rid, label ->
                         randomQuery = null
-                        // 预选 = 一次性导航意图，必须在点击时刻执行；不可退回 EhTagScreen 的组合副作用
-                        // （阅读器返回重进组合树会重放，把用户已删的预载 tag 加回来）
                         ehTagVm.applyPreload(rid)
                         screen = Screen.EhTags(rid, label)
                     }
@@ -200,27 +319,40 @@ internal fun AppRoot(
                 },
             )
             is Screen.Reader -> {
-              key(s.bookId) {
-                val opened by readerVm.open.collectAsState()
-                androidx.compose.runtime.LaunchedEffect(s.bookId) {
-                    if (opened.bookId != s.bookId) {
-                        readerVm.openBook(s.bookId, s.title, s.forceTranslate)
+                key(s.bookId) {
+                    val opened by readerVm.open.collectAsState()
+                    LaunchedEffect(s.bookId) {
+                        if (opened.bookId != s.bookId) {
+                            readerVm.openBook(s.bookId, s.title, s.forceTranslate)
+                        }
                     }
+                    ReaderScreen(
+                        vm = readerVm,
+                        onBack = closeReader,
+                        fullscreenReading = fullscreenReading,
+                        onFullscreenReadingChanged = setFullscreenReading,
+                        showReaderStatus = showReaderStatus,
+                        onShowReaderStatusChanged = setShowReaderStatus,
+                        onNextBook = { openNextBook(s) },
+                        onRandomNext = randomQuery?.let { query -> { openRandom(query, s.bookId) } },
+                        randomBusy = bookSwitchBusy,
+                        onViewSameSeries = randomQuery?.let { { openRelatedFromRandom(s, wantSeries = true) } },
+                        onViewSameAuthor = randomQuery?.let { { openRelatedFromRandom(s, wantSeries = false) } },
+                        relatedBusy = relatedBusy,
+                        pageKeys = readerPageKeys.takeIf {
+                            s == current && opened.bookId == s.bookId && !bookSwitchBusy && relatedChooser == null
+                        },
+                    )
                 }
-                ReaderScreen(
-                    vm = readerVm,
-                    onBack = closeReader,
-                    fullscreenReading = fullscreenReading,
-                    onFullscreenReadingChanged = setFullscreenReading,
-                    onRandomNext = randomQuery?.let { query -> { openRandom(query, s.bookId) } },
-                    randomBusy = randomBusy,
-                )
-              }
             }
             is Screen.Settings -> SettingsScreen(
                 onBack = closeSettings,
+                onOrientationChanged = onOrientationChanged,
                 fullscreenReading = fullscreenReading,
                 onFullscreenReadingChanged = setFullscreenReading,
+                showReaderStatus = showReaderStatus,
+                onShowReaderStatusChanged = setShowReaderStatus,
+                shelfVm = shelfVm,
             )
             is Screen.EhTags -> EhTagScreen(
                 vm = ehTagVm,
@@ -234,5 +366,25 @@ internal fun AppRoot(
                 onBookDetails = { id, title -> randomQuery = null; screen = Screen.Details(id, title, s) },
             )
         }
+    }
+
+    relatedChooser?.let { chooser ->
+        AlertDialog(
+            onDismissRequest = { relatedChooser = null },
+            title = { Text(chooser.title) },
+            text = {
+                Column(Modifier.fillMaxWidth()) {
+                    chooser.targets.forEach { target ->
+                        TextButton(
+                            onClick = { navigateToRelated(target, chooser.sourceReader) },
+                            modifier = Modifier.fillMaxWidth(),
+                        ) { Text(target.label) }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { relatedChooser = null }) { Text("取消") }
+            },
+        )
     }
 }

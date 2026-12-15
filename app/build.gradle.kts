@@ -16,8 +16,8 @@ android {
         applicationId = "com.comicshelf.app"
         minSdk = 30
         targetSdk = 36
-        versionCode = 33
-        versionName = "0.5.19-shelfpos-android"
+        versionCode = 36
+        versionName = "0.5.20"
 
         externalNativeBuild {
             cmake {
@@ -117,15 +117,6 @@ android {
         getByName("ehdev") {
             java.srcDir("src/ehdebug/java")
             manifest.srcFile("src/ehdebug/AndroidManifest.xml")
-        }
-    }
-}
-
-androidComponents {
-    onVariants(selector().withBuildType("sgoucomic")) { variant ->
-        variant.outputs.forEach { output ->
-            output.versionCode.set(35)
-            output.versionName.set("0.5.19-details-random")
         }
     }
 }

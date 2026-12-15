@@ -5,6 +5,7 @@
 // 打开的文件在生命周期内持有会话；会话掉线时 read() 会用新会话重开文件并 seek
 // 回原位置（对调用方透明）。
 #include "vfs/vfs.h"
+#include "vfs/smb_watch.h"
 
 #include <chrono>
 #include <condition_variable>
@@ -41,20 +42,21 @@ bool smb_list_shares(const std::string&, const std::string&, const std::string&,
 #include <fcntl.h>
 // libsmb2.h 不是自包含的：协议常量/类型在 smb2.h 里（官方示例也是两行一起 include）。
 #include <smb2/smb2.h>
+#include <smb2/smb2-errors.h>
 #include <smb2/libsmb2.h>
 #include <smb2/libsmb2-share-enum.h>
 
 // 本版本头文件漏了声明（.so 里有导出符号）
 extern "C" void smb2_free_data(struct smb2_context* smb2, void* ptr);
 
-#include "vfs/smb_watch.h"
 #include "vfs/stall_watch.h"
 
 #include <atomic>
+#include <cerrno>
 #include <csignal>
 #include <dlfcn.h>
 #include <unwind.h>
-#include <sys/select.h>
+#include <poll.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 #include <android/log.h>
@@ -544,105 +546,105 @@ public:
 
     ~SmbWatcherImpl() override { stop(); }
 
-    bool start(std::string* err) {
-        // 先探一次，把凭据/路径错误立刻报给调用者；随后交给线程（含重连）
-        smb2_context* probe = SmbPool::connect(&cfg_, err);
-        if (!probe) return false;
-        smb2_destroy_context(probe);
-        stop_ = false;
-        th_ = std::thread([this] { thread_main(); });
-        return true;
-    }
+    void start() { th_ = std::thread([this] { thread_main(); }); }
 
     void stop() override {
-        stop_ = true;
+        {
+            std::lock_guard<std::mutex> g(m_);
+            stop_ = true;
+        }
+        retry_cv_.notify_all();
         if (th_.joinable()) th_.join();
-        destroy_ctx();
-        alive_ = false;
     }
 
-    bool alive() const override { return alive_.load(); }
+    SmbWatchState state() const override { return state_.load(); }
+
+    void recheck() override {
+        if (state() == SmbWatchState::Unsupported) {
+            th_.join();
+            state_ = SmbWatchState::Connecting;
+            start();
+        } else if (state() == SmbWatchState::Retrying) {
+            {
+                std::lock_guard<std::mutex> g(m_);
+                retry_now_ = true;
+            }
+            retry_cv_.notify_all();
+        }
+    }
 
 private:
+    static bool notify_unsupported(const std::string& err) {
+        return err.find("STATUS_NOT_SUPPORTED") != std::string::npos ||
+               err.find("STATUS_NOT_IMPLEMENTED") != std::string::npos;
+    }
+
     void thread_main() {
-        // 断线自愈：NAS 会主动断开长挂的空闲连接（也会限制每用户连接数），
-        // 断开后退避重连并重新订阅，保证"NAS 上加书 → 手机几秒内出现"的承诺。
         int backoff_ms = 2000;
-        std::string unsupported;
         while (!stop_) {
             std::string err;
-            if (!connect_ctx(&err)) {
-                if (err.find("STATUS_NOT_SUPPORTED") != std::string::npos) {
-                    unsupported = err;
-                    break; // 服务器就是不支持，别死循环
+            notify_error_ = 0;
+            bool unsupported = false;
+            ctx_ = SmbPool::connect(&cfg_, &err);
+            if (ctx_ && !stop_) {
+                // 此调用会打开库根目录；不需要另建一条连接做探测。
+                if (smb2_notify_change_async(ctx_, dir_.c_str(), SMB2_CHANGE_NOTIFY_WATCH_TREE,
+                                             kFilter, 1, &SmbWatcherImpl::on_notify, this) < 0) {
+                    err = smb_err(ctx_);
+                    unsupported = notify_unsupported(err);
+                } else {
+                    // 建连/打开目录限时，但 CHANGE_NOTIFY 空闲时可以一直等待。
+                    smb2_set_timeout(ctx_, 0);
+                    state_ = SmbWatchState::Watching;
+                    log_info("smb watch: 已发出订阅 " + dir_);
+                    const auto started = now_ms();
+                    while (!stop_ && !notify_error_) {
+                        pollfd pfd{smb2_get_fd(ctx_), static_cast<short>(smb2_which_events(ctx_)), 0};
+                        const int rc = ::poll(&pfd, 1, 200);
+                        if (rc < 0 && errno == EINTR) continue;
+                        if (pfd.fd < 0 || rc < 0 || smb2_service(ctx_, pfd.revents) < 0) {
+                            err = smb_err(ctx_);
+                            bump_smb_epoch();
+                            break;
+                        }
+                        flush_pending();
+                    }
+                    if (notify_error_) {
+                        err = smb_err(ctx_);
+                        // 不同 libsmb2 版本的回调可能给 NTSTATUS，也可能给 errno。
+                        const auto status = static_cast<uint32_t>(notify_error_);
+                        unsupported = status == SMB2_STATUS_NOT_SUPPORTED ||
+                                      status == SMB2_STATUS_NOT_IMPLEMENTED ||
+                                      notify_error_ == -ENOTSUP || notify_error_ == -ENOSYS ||
+                                      notify_unsupported(err);
+                    }
+                    // 被服务端立即拒绝的订阅也应退避；稳定连接掉线则快速重连。
+                    if (now_ms() - started >= 2000) backoff_ms = 2000;
                 }
-                log_warn("smb watch: 重连失败: " + err);
-                sleep_ms(backoff_ms);
-                backoff_ms = std::min(backoff_ms * 2, 60000);
-                continue;
-            }
-            if (smb2_notify_change_async(ctx_, dir_.c_str(), SMB2_CHANGE_NOTIFY_WATCH_TREE,
-                                         kFilter, 1 /* loop：每次回复后自动续订 */,
-                                         &SmbWatcherImpl::on_notify, this) < 0) {
-                std::string e = smb_err(ctx_);
-                destroy_ctx();
-                if (e.find("STATUS_NOT_SUPPORTED") != std::string::npos) {
-                    unsupported = e;
-                    break;
-                }
-                log_warn("smb watch: 订阅失败: " + e);
-                sleep_ms(backoff_ms);
-                backoff_ms = std::min(backoff_ms * 2, 60000);
-                continue;
-            }
-            alive_ = true;
-            backoff_ms = 2000; // 连上了就把退避复位
-            log_info("smb watch: 已订阅 " + dir_);
-            while (!stop_) {
-                fd_set rfds;
-                FD_ZERO(&rfds);
-                const int fd = smb2_get_fd(ctx_);
-                if (fd >= 0) FD_SET(fd, &rfds);
-                struct timeval tv{};
-                tv.tv_sec = 0;
-                tv.tv_usec = 200 * 1000;
-                const int rc = ::select(fd + 1, &rfds, nullptr, nullptr, &tv);
-                int revents = 0;
-                if (rc > 0 && fd >= 0 && FD_ISSET(fd, &rfds)) revents = smb2_which_events(ctx_);
-                if (smb2_service(ctx_, revents) < 0) {
-                    log_warn("smb watch: 连接断开（稍后重连）: " + smb_err(ctx_));
-                    bump_smb_epoch();  // 连接已死：在途任务的结果不可信
-                    break;
-                }
-                flush_pending();
             }
             destroy_ctx();
-            alive_ = false;
+            if (stop_) return;
+            if (unsupported) {
+                state_ = SmbWatchState::Unsupported;
+                log_warn("smb watch: 服务器不支持 CHANGE_NOTIFY: " + err);
+                return;
+            }
+            state_ = SmbWatchState::Retrying;
+            log_warn("smb watch: 连接或订阅失败，稍后重试: " + err);
+            std::unique_lock<std::mutex> lk(m_);
+            retry_cv_.wait_for(lk, std::chrono::milliseconds(backoff_ms),
+                               [this] { return stop_.load() || retry_now_; });
+            backoff_ms = retry_now_ ? 2000 : std::min(backoff_ms * 2, 60000);
+            retry_now_ = false;
         }
-        destroy_ctx();
-        alive_ = false;
-        if (!stop_) {
-            if (!unsupported.empty())
-                log_warn("smb watch: 服务器不支持 CHANGE_NOTIFY: " + unsupported);
-            else
-                log_warn("smb watch: 监视已停止 " + dir_);
-        }
-    }
-
-    static void sleep_ms(int ms) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(ms));
-    }
-
-    bool connect_ctx(std::string* err) {
-        if (ctx_) return true;
-        ctx_ = SmbPool::connect(&cfg_, err);
-        return ctx_ != nullptr;
     }
 
     void destroy_ctx() {
         if (!ctx_) return;
+        closing_ = true;
         smb2_destroy_context(ctx_);
         ctx_ = nullptr;
+        closing_ = false;
     }
 
     // 事件批量攒 1.5s 再回抛：一次拷贝大量文件会产生成百上千条事件。
@@ -658,15 +660,14 @@ private:
         if (cb_) cb_(batch);
     }
 
-    static void on_notify(smb2_context* c, int status, void* cmd_data, void* cb_data) {
+    static void on_notify(smb2_context*, int status, void* cmd_data, void* cb_data) {
         auto* self = static_cast<SmbWatcherImpl*>(cb_data);
-        if (status || !cmd_data) {
-            if (status) {
-                log_warn("smb watch: notify 失败: " + smb_err(c));
-                self->alive_ = false;
-            }
+        if (self->stop_ || self->closing_) return;
+        if (status) {
+            self->notify_error_ = status;  // 退出本轮、重新订阅，不能在回调内销毁 ctx。
             return;
         }
+        if (!cmd_data) return;
         std::vector<SmbChange> evs;
         for (auto* it = static_cast<struct smb2_file_notify_change_information*>(cmd_data);
              it; it = it->next) {
@@ -716,8 +717,12 @@ private:
     smb2_context* ctx_ = nullptr;
     std::thread th_;
     std::atomic<bool> stop_{false};
-    std::atomic<bool> alive_{false};
+    std::atomic<SmbWatchState> state_{SmbWatchState::Connecting};
+    bool closing_ = false;   // 仅监视线程及其 libsmb2 回调使用。
+    int notify_error_ = 0;
     std::mutex m_;
+    std::condition_variable retry_cv_;
+    bool retry_now_ = false;
     std::vector<SmbChange> pending_;
     int64_t first_event_ms_ = 0;
 };
@@ -760,25 +765,9 @@ bool smb_list_shares(const std::string& host, const std::string& user,
 }
 
 std::shared_ptr<SmbWatcher> make_smb_watcher(const SmbConfig& cfg, const std::string& dir_rel,
-                                             SmbWatcher::Callback cb, std::string* err) {
-    // 先确认目录可访问（凭据/路径错误在这里就能报出来）
-    std::string verr;
-    auto vfs = make_smb_vfs_impl(cfg, &verr);
-    if (!vfs) {
-        if (err) *err = verr;
-        return nullptr;
-    }
-    vfs::FileStat st;
-    if (!vfs->stat(dir_rel, &st) || !st.is_dir) {
-        if (err) *err = "监视目录不存在: " + dir_rel;
-        return nullptr;
-    }
+                                             SmbWatcher::Callback cb, std::string*) {
     auto w = std::make_shared<SmbWatcherImpl>(cfg, norm_path(dir_rel), std::move(cb));
-    std::string serr;
-    if (!w->start(&serr)) {
-        if (err) *err = serr;
-        return nullptr;
-    }
+    w->start();
     return w;
 }
 

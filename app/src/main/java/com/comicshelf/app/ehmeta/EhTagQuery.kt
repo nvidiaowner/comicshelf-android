@@ -209,6 +209,11 @@ class EhTagQuery(
         }
     }
 
+    /** 复用已打开的只读连接批量解析书架显示名，避免每次分页反复开关 3 个 SQLite 文件。 */
+    suspend fun resolveShelfTitles(books: Map<Long, String>): Map<Long, String> = io {
+        lookupShelfTitles(books, meta, lib, match)
+    }
+
     /** 一本书（按 path）的匹配 gid 与其全部 EH tag */
     suspend fun bookInfo(path: String): BookEhInfo = io {
         var gid = -1L

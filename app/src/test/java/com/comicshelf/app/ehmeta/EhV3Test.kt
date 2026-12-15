@@ -146,8 +146,8 @@ class EhV3Test {
     @Test
     fun matchEmojiNoiseSegment() {
         // 与参考语义对齐后的行为：emoji 噪声段可丢 → 退化候选不因计长差异而改变
-        val probe = indexOf(mapOf("[QA Team] Sample Comic 📚✨🔷🟢❗ [Chinese]" to 900000006))
-        assertEquals(900000006, EhV3.match("[QA Team] Sample Comic 📚✨🔷🟢❗ [Chinese].zip", probe))
+        val probe = indexOf(mapOf("[GSUS] comic 4P 🥵🍆🍆🍆💢 [Chinese]" to 483058))
+        assertEquals(483058, EhV3.match("[GSUS] comic 4P 🥵🍆🍆🍆💢 [Chinese].zip", probe))
     }
 
     @Test

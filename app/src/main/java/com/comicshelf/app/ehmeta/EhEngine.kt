@@ -161,33 +161,9 @@ object EhEngine {
     }
 
     private fun runMatchInner(onLog: (String) -> Unit) {
-        val dir = EhMetaManager.ehDir()
-        val keysFile = File(dir, EhMetaManager.KEYS_NAME)
-        if (!keysFile.isFile) throw IllegalStateException("keys.bin 不存在，请先导入")
-        EhKeysIndex(keysFile).use { idx ->
-            EhMatchStore(dir).use { store ->
-                val libDb = File(AppContextHolder.app.filesDir, "data/library.db")
-                // v2 迁移（P-M9/P-M10）：算法换代 → force 全量重算（合成 gid 行保号）；已删位图改投
-                val force = store.algoVersion() != EhMetaManager.MATCH_ALGO_VERSION
-                val st = EhMatcher().run(libDb, idx, store, { done, total ->
-                    setPhase(EhPhase.Matching(done, total))
-                }, { cancelRequested }, force = force,
-                    isExpunged = EhMetaManager.expungedPredicate())
-                if (force || st.newlyMatched > 20_000) {
-                    val t0 = System.currentTimeMillis()
-                    runCatching { store.vacuum() }
-                    Log.i(TAG, "match.db vacuum ${System.currentTimeMillis() - t0}ms")
-                }
-                runCatching { store.setAlgoVersion(EhMetaManager.MATCH_ALGO_VERSION) }
-                runCatching {
-                    store.writeLocalStats(File(dir, "localstats.bin"))
-                }.onFailure { Log.w(TAG, "localstats 写入失败: ${it.message}") }
-                matchVersion++      // 本地统计失效（tag 查询层下轮自载）
-                _titleVersion.update { it + 1 }
-                onLog("match 完成: total=${st.total} matched=${st.matched} newly=${st.newlyMatched} " +
-                    "force=$force wall=${st.elapsedMs}ms")
-            }
-        }
+        val st = matchLibrary { done, total -> setPhase(EhPhase.Matching(done, total)) }
+        onLog("match 完成: total=${st.total} matched=${st.matched} newly=${st.newlyMatched} " +
+            "wall=${st.elapsedMs}ms")
     }
 
     /** 已导入数据的幂等升级：仅索引变化时重建 keys，匹配策略变化时重匹旧记录。 */

@@ -2,15 +2,21 @@ package com.comicshelf.app
 
 import android.app.Application
 import com.comicshelf.app.core.ArchiveCache
+import com.comicshelf.app.core.DataBackup
 import com.comicshelf.app.core.NativeBridge
 import com.comicshelf.app.core.SmbCreds
+import com.comicshelf.app.ehmeta.EhMetaManager
 import kotlinx.coroutines.runBlocking
 import java.io.File
 
 class ComicShelfApp : Application() {
+    var restoredBackup = false
+        private set
+
     override fun onCreate() {
         super.onCreate()
         com.comicshelf.app.util.initAppContext(this)
+        restoredBackup = DataBackup.applyPending(filesDir, EhMetaManager.ehDir())
         val data = File(filesDir, "data").apply { mkdirs() }
         val tmp = cacheDir.resolve("rar").apply { mkdirs() }
         runBlocking { NativeBridge.start(data.absolutePath, tmp.absolutePath) }

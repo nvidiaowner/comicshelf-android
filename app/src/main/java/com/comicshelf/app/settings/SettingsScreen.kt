@@ -1,5 +1,7 @@
 package com.comicshelf.app.settings
 
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -12,7 +14,6 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material.icons.filled.Speed
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -28,6 +29,7 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -35,13 +37,22 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalUriHandler
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.comicshelf.app.core.ArchiveCache
 import com.comicshelf.app.core.CoreDispatcher
 import com.comicshelf.app.core.CsSettings
 import com.comicshelf.app.core.NativeBridge
+import com.comicshelf.app.reader.OcrBackend
+import com.comicshelf.app.reader.OcrModels
+import com.comicshelf.app.reader.OnnxOcr
+import com.comicshelf.app.reader.ReaderMode
+import com.comicshelf.app.shelf.ShelfViewModel
+import com.comicshelf.app.util.SystemDocument
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -50,8 +61,12 @@ import java.io.File
 @Composable
 fun SettingsScreen(
     onBack: () -> Unit,
+    onOrientationChanged: (AppOrientation) -> Unit,
     fullscreenReading: Boolean,
     onFullscreenReadingChanged: (Boolean) -> Unit,
+    showReaderStatus: Boolean,
+    onShowReaderStatusChanged: (Boolean) -> Unit,
+    shelfVm: ShelfViewModel,
 ) {
     val scope = rememberCoroutineScope()
     var selftestReport by remember { mutableStateOf<String?>(null) }
@@ -74,24 +89,51 @@ fun SettingsScreen(
                 .verticalScroll(rememberScrollState())
                 .padding(horizontal = 16.dp),
         ) {
+            SettingsSection("显示") {
+                var orientation by remember { mutableStateOf(AppOrientation.load()) }
+                SettingsChoice(
+                    title = "应用屏幕方向",
+                    options = AppOrientation.entries.map { it to it.label },
+                    selected = orientation,
+                    onSelect = {
+                        it.save()
+                        orientation = it
+                        onOrientationChanged(it)
+                    },
+                )
+            }
             SettingsSection("阅读") {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text("全屏阅读", Modifier.weight(1f))
+                SettingRow("全屏阅读") {
                     Switch(checked = fullscreenReading, onCheckedChange = onFullscreenReadingChanged)
                 }
                 Text("隐藏状态栏和导航栏，从屏幕边缘滑动可临时显示。", style = MaterialTheme.typography.bodySmall)
+                SettingRow("阅读时显示页码、时间和电量") {
+                    Switch(checked = showReaderStatus, onCheckedChange = onShowReaderStatusChanged)
+                }
+                Text("工具栏隐藏后，在右下角始终显示当前页码、时间与电量。", style = MaterialTheme.typography.bodySmall)
+                var direction by remember { mutableStateOf(ReaderMode.defaultDirection()) }
+                SettingsChoice(
+                    title = "默认阅读方向",
+                    options = ReaderMode.directionOptions,
+                    selected = direction,
+                    onSelect = {
+                        ReaderMode.saveDefaultDirection(it)
+                        direction = it
+                    },
+                )
+                Text("用于未单独设置方向的书籍。", style = MaterialTheme.typography.bodySmall)
             }
-            SettingsSection("离线翻译（本机 NPU）") {
-                OfflineOcrSection()
+            SettingsSection("数据导入与导出") {
+                BackupSection()
             }
-            SettingsSection("本机翻译模型（内置, 离线）") {
-                LocalLlmSection()
+            SettingsSection("漫画翻译") {
+                TranslateSection()
             }
             SettingsSection("网络书库（SMB / NAS）") {
-                SmbSection()
+                SmbSection(shelfVm)
             }
-            SettingsSection("翻译服务（旁车模式）") {
-                TranslateSection()
+            SettingsSection("翻译与封面缓存") {
+                TranslationCacheSection()
             }
             SettingsSection("E-Hentai 数据") {
                 com.comicshelf.app.ehmeta.EhSettingsSection()
@@ -120,7 +162,7 @@ fun SettingsScreen(
                 }
             }
             SettingsSection("关于") {
-                Text("ComicShelf for Android\n核心与 Windows 版同源（SQLite WAL · 增量扫描 · 三级封面缓存 · miniz/UnRAR · stb/WebP/AVIF 解码链）。",
+                Text("${stringResource(com.comicshelf.app.R.string.app_name)} for Android\n核心与 Windows 版同源（SQLite WAL · 增量扫描 · 三级封面缓存 · miniz/UnRAR · stb/WebP/AVIF 解码链）。",
                      style = MaterialTheme.typography.bodySmall)
             }
             Spacer(Modifier.height(32.dp))
@@ -128,14 +170,10 @@ fun SettingsScreen(
     }
 }
 
-/**
- * 离线翻译说明与模型包状态。翻译默认关闭：在阅读器点“翻译”按钮或书架
- * 长按选择“为本册启用翻译”后，才会为该本书启动（每本书单独记忆）。
- */
 @Composable
 private fun LocalLlmSection() {
     val scope = rememberCoroutineScope()
-    var enabled by remember { mutableStateOf(CsSettings.bool("llm_local_enabled", false)) }
+    var remoteFallback by remember { mutableStateOf(CsSettings.bool("llm_remote_fallback", true)) }
     var path by remember {
         mutableStateOf(CsSettings.get("llm_local_path",
             com.comicshelf.app.reader.OnDeviceTranslator.DEFAULT_LOCAL_MODEL))
@@ -144,40 +182,91 @@ private fun LocalLlmSection() {
     var busy by remember { mutableStateOf(false) }
     var status by remember { mutableStateOf("") }
     var sample by remember { mutableStateOf("") }
+    var selectedName by remember { mutableStateOf<String?>(null) }
+    var selectionError by remember { mutableStateOf<String?>(null) }
 
     fun refreshStatus() {
         scope.launch {
-            status = withContext(CoreDispatcher) {
-                val exists = java.io.File(path).isFile()
+            val location = path
+            val (name, detail) = withContext(Dispatchers.IO) {
+                val documentName = if (SystemDocument.isDocument(location)) {
+                    runCatching { SystemDocument.displayName(android.net.Uri.parse(location)) }.getOrNull()
+                } else null
                 val info = NativeBridge.llmLocalInfo()
-                val size = if (exists) "%.2f GB".format(java.io.File(path).length() / 1073741824.0)
-                           else "文件不存在"
-                "$info\n模型: $path ($size)"
+                val size = runCatching { SystemDocument.withFile(location) { it.length() } }.getOrDefault(0)
+                val sizeText = if (size > 0) fmtSize(size) else "文件不可读"
+                documentName to "$info\n模型：${documentName ?: location}（$sizeText）"
             }
+            if (location == path) {
+                selectedName = name
+                status = detail
+            }
+        }
+    }
+    val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        scope.launch {
+            busy = true
+            selectionError = null
+            val picked = withContext(Dispatchers.IO) {
+                runCatching {
+                    val name = SystemDocument.displayName(uri) ?: ""
+                    require(name.endsWith(".gguf", ignoreCase = true)) { "请选择 .gguf 模型文件" }
+                    SystemDocument.withFile(uri.toString()) {
+                        require(it.canRead()) { "文件无法读取，请从本地存储选择" }
+                    }
+                    SystemDocument.persistRead(uri)
+                    val old = CsSettings.get("llm_local_path", "")
+                    if (uri.toString() != old) NativeBridge.llmLocalUnload()
+                    CsSettings.set("llm_local_path", uri.toString())
+                    CsSettings.save()
+                    name
+                }
+            }
+            picked.onSuccess {
+                path = uri.toString()
+                selectedName = it
+                refreshStatus()
+            }.onFailure { selectionError = it.message ?: "无法读取所选模型" }
+            busy = false
         }
     }
     LaunchedEffect(Unit) { refreshStatus() }
 
     Column {
         Text(
-            "内置 llama.cpp 推理（Hy-MT2-1.8B GGUF，约 1.1GB，放 /sdcard/ComicShelfModels/hymt/）。\n" +
-                "开启后翻译完全离线；未开启或加载失败时自动回退到上面的旁车服务。\n" +
-                "速度参考（骁龙8Gen2，4 线程）：一页 6 句台词约 5 秒。",
+            "在设备上生成译文。下载 Hy-MT2 GGUF（约 1.1 GB），用「选择 GGUF 文件」选取，可点「加载模型」确认。",
             style = MaterialTheme.typography.bodySmall,
         )
         Spacer(Modifier.height(8.dp))
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Switch(checked = enabled, onCheckedChange = {
-                enabled = it
-                CsSettings.setBool("llm_local_enabled", it)
-                CsSettings.save()
-            })
-            Spacer(Modifier.width(8.dp))
-            Text(if (enabled) "本机模型优先" else "使用旁车服务")
+        if (CsSettings.get("llm_url", "").isNotBlank()) {
+            SettingRow("本机失败时改用已配置的网关") {
+                Switch(checked = remoteFallback, onCheckedChange = {
+                    remoteFallback = it
+                    CsSettings.setBool("llm_remote_fallback", it)
+                    CsSettings.save()
+                })
+            }
         }
         Spacer(Modifier.height(6.dp))
-        OutlinedTextField(path, { path = it }, Modifier.fillMaxWidth(), singleLine = true,
-                          label = { Text("GGUF 路径") })
+        OutlinedTextField(
+            selectedName ?: path, { path = it; selectedName = null },
+            Modifier.fillMaxWidth(), singleLine = true, label = { Text("GGUF 模型文件") },
+            enabled = !busy, readOnly = selectedName != null,
+        )
+        if (selectedName != null) {
+            TextButton(enabled = !busy, onClick = {
+                path = com.comicshelf.app.reader.OnDeviceTranslator.DEFAULT_LOCAL_MODEL
+                selectedName = null
+            }) { Text("手动输入路径") }
+        }
+        OutlinedButton(enabled = !busy, onClick = {
+            runCatching { picker.launch(arrayOf("*/*")) }
+                .onFailure { selectionError = "无法打开系统文件选择器" }
+        }) { Text("选择 GGUF 文件") }
+        ModelDownloadButton("下载 Hy-MT2 GGUF",
+            "https://huggingface.co/tencent/Hy-MT2-1.8B-GGUF/blob/main/Hy-MT2-1.8B-Q4_K_M.gguf")
+        selectionError?.let { Text(it, color = MaterialTheme.colorScheme.error) }
         Spacer(Modifier.height(6.dp))
         Row(verticalAlignment = Alignment.CenterVertically) {
             OutlinedTextField(threads, { threads = it }, Modifier.width(120.dp), singleLine = true,
@@ -208,7 +297,7 @@ private fun LocalLlmSection() {
             }) { Text("卸载") }
         }
         Spacer(Modifier.height(8.dp))
-        OutlinedButton(enabled = !busy && enabled, onClick = {
+        OutlinedButton(enabled = !busy, onClick = {
             busy = true
             sample = ""
             scope.launch {
@@ -242,32 +331,48 @@ private fun LocalLlmSection() {
 }
 
 @Composable
-private fun SmbSection() {
+private fun SmbSection(shelfVm: ShelfViewModel) {
     val scope = rememberCoroutineScope()
-    var status by remember { mutableStateOf("") }
+    val libraries by shelfVm.libraries.collectAsState()
+    val scan by shelfVm.scan.collectAsState()
+    val smb = libraries.filter { it.root.startsWith("smb://", ignoreCase = true) }
+    var status by remember { mutableStateOf("正在读取同步状态…") }
     var busy by remember { mutableStateOf(false) }
-    LaunchedEffect(Unit) {
-        status = withContext(CoreDispatcher) { NativeBridge.autoSyncStatus(false) }
+    var recheck by remember { mutableStateOf(0) }
+    LaunchedEffect(recheck) {
+        status = withContext(Dispatchers.IO) { NativeBridge.autoSyncStatus(recheck > 0) }
+        busy = false
+        while (true) {
+            delay(1000)
+            status = withContext(Dispatchers.IO) { NativeBridge.autoSyncStatus() }
+        }
     }
     Column {
         Text(
             "SMB 书库支持：\n" +
                 "· 目录浏览/扫描/读压缩包 全部按需随机读，不会整档下载（RAR 例外，首次会缓存）\n" +
-                "· 实时同步依赖服务器的 CHANGE_NOTIFY；威联通/群晖(Samba) 支持，未支持时请用“重扫”",
+                "· 实时同步断线后会自动重连。离线期间漏同步的文件，可在这里重扫。",
             style = MaterialTheme.typography.bodySmall,
         )
         Spacer(Modifier.height(8.dp))
-        Row(verticalAlignment = Alignment.CenterVertically) {
+        if (smb.isNotEmpty()) {
             OutlinedButton(enabled = !busy, onClick = {
                 busy = true
-                scope.launch {
-                    status = withContext(CoreDispatcher) { NativeBridge.autoSyncStatus(true) }
-                    busy = false
-                }
+                recheck++
             }) { Text(if (busy) "检测中…" else "重新检测") }
-            Spacer(Modifier.width(12.dp))
-            Text(status, style = MaterialTheme.typography.bodySmall,
-                 color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        Text(status, style = MaterialTheme.typography.bodySmall,
+             color = MaterialTheme.colorScheme.onSurfaceVariant)
+        for (library in smb) {
+            val scanning = scan?.running == true && scan?.libId == library.id
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Text(library.name, Modifier.weight(1f))
+                Spacer(Modifier.width(12.dp))
+                TextButton(enabled = scan?.running != true && scan?.paused != true,
+                           onClick = { shelfVm.rescan(library.id) }) {
+                    Text(if (scanning) "正在重扫…" else "重扫")
+                }
+            }
         }
         Spacer(Modifier.height(12.dp))
         // ---- RAR 整档缓存: 占用 + 一键释放（smb:// RAR 首次打开整档落盘, 无上限）----
@@ -321,51 +426,99 @@ private fun SmbSection() {
 
 @Composable
 private fun OfflineOcrSection() {
-    val ctx = com.comicshelf.app.util.AppContextHolder.app
-    var probe by remember { mutableStateOf<Pair<String, Long>?>(null) }
-    fun runProbe() {
-        val ext = ctx.getExternalFilesDir(null)
-        val cands = buildList {
-            val custom = runCatching { CsSettings.get("vl_model_dir", "") }.getOrDefault("")
-            if (custom.isNotBlank()) add(File(custom))
-            if (ext != null) add(File(ext, "vlmodel"))
-            add(File("/sdcard/ComicShelfModels/vlmodel"))
-        }
-        probe = cands.firstOrNull { File(it, "vl_ctx.bin").isFile }
-            ?.let { dir ->
-                val size = File(dir, "vl_ctx.bin").length() + File(dir, "vl_embed_f16.bin").length()
-                dir.absolutePath to size
+    val scope = rememberCoroutineScope()
+    var backend by remember { mutableStateOf(OcrBackend.load()) }
+    var modelDir by remember(backend) { mutableStateOf<File?>(null) }
+    var bundledAvailable by remember { mutableStateOf<Boolean?>(null) }
+    var refresh by remember { mutableStateOf(0) }
+    var notice by remember { mutableStateOf<String?>(null) }
+    fun selectBackend(choice: OcrBackend) {
+        if (choice == backend) return
+        choice.save()
+        backend = choice
+        notice = "已保存。重启应用后切换识字方式。"
+    }
+    val folderPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        val path = SystemDocument.localDirectory(uri)
+        val selected = backend
+        scope.launch {
+            val folder = withContext(Dispatchers.IO) {
+                path?.let(::File)?.takeIf { OcrModels.complete(it, selected) }?.also {
+                    CsSettings.set(OcrModels.settingKey(selected), it.absolutePath)
+                    CsSettings.save()
+                }
             }
-    }
-    LaunchedEffect(Unit) { runProbe() }
-    Column {
-        Text(
-            "默认不翻译。在阅读器点“翻译”按钮（或书架长按书籍）可为本册启用；" +
-            "启用后识别与翻译都在本机运行，结果按页缓存。",
-            style = MaterialTheme.typography.bodySmall,
-        )
-        Spacer(Modifier.height(10.dp))
-        val p = probe
-        if (p != null) {
-            Text("VL 模型包：已就绪（%.1f GB）".format(p.second / 1e9),
-                 style = MaterialTheme.typography.bodyMedium,
-                 color = MaterialTheme.colorScheme.primary)
-            Text(p.first, style = MaterialTheme.typography.bodySmall,
-                 color = MaterialTheme.colorScheme.onSurfaceVariant)
-        } else {
-            Text("VL 模型包：未找到", style = MaterialTheme.typography.bodyMedium,
-                 color = MaterialTheme.colorScheme.error)
-            Text(
-                "将 PaddleOCR-VL-For-Manga 模型包放到以下任一位置即可：\n" +
-                "/sdcard/ComicShelfModels/vlmodel/（含 vl_ctx.bin、vl_embed_f16.bin、" +
-                "vl_vocab.tsv、vl_prompt_ids.i64、vl_mrope.i32、libQnnHtpV73Skel.so）",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
+            if (backend == selected && folder != null) modelDir = folder
+            notice = when {
+                path == null -> "请选择本机存储中的模型文件夹"
+                folder == null -> "所选文件夹缺少当前 OCR 模块的模型文件"
+                else -> "已保存模型文件夹；重启应用后生效"
+            }
         }
-        Spacer(Modifier.height(8.dp))
-        OutlinedButton(onClick = { runProbe() }) { Text("重新检测") }
     }
+    LaunchedEffect(backend, refresh) {
+        val selected = backend
+        val (folder, bundled) = withContext(Dispatchers.IO) {
+            OcrModels.find(selected) to OnnxOcr.hasBundledModels()
+        }
+        modelDir = folder
+        bundledAvailable = bundled
+    }
+    Column {
+        val options = OcrBackend.entries.filter {
+            it.needsModelFolder || bundledAvailable == true || it == backend
+        }
+        SettingsChoice("用什么识别", options.map { it to it.label }, backend, ::selectBackend)
+        val summary = when {
+            bundledAvailable == null -> "正在检查模型…"
+            backend == OcrBackend.PP_OCR && bundledAvailable == true ->
+                "轻量识字（PP-OCRv5）已内置，不用下载或选择文件夹。"
+            backend == OcrBackend.PP_OCR -> "此安装包未内置 PP-OCRv5，请改选其他识字方式。"
+            modelDir != null -> "已找到专用模型包：${modelDir?.absolutePath}"
+            backend == OcrBackend.VULKAN -> "未安装 Vulkan 专用漫画模型包（ncnn 格式）。"
+            backend == OcrBackend.SIMD -> "未安装 CPU SIMD 专用漫画模型包（ncnn 格式）。"
+            else -> "未安装高通 NPU 专用漫画模型包（含 vl_ctx.bin）。"
+        }
+        Text(summary, style = MaterialTheme.typography.bodySmall)
+        if (backend.needsModelFolder && bundledAvailable == true && modelDir == null) {
+            Text(
+                if (backend == OcrBackend.SIMD) "现在可改用内置的轻量识字，无需选文件。"
+                else "缺少专用模型时可用内置的轻量识字，也可以直接选定它。",
+                style = MaterialTheme.typography.bodySmall,
+            )
+            TextButton(onClick = { selectBackend(OcrBackend.PP_OCR) }) {
+                Text("改用内置轻量识字")
+            }
+        }
+        val detail = when (backend) {
+            OcrBackend.VULKAN -> "加载专用模型后优先用显卡；显卡不可用时用 CPU。"
+            OcrBackend.SIMD -> "只用 CPU，和 Vulkan 共用同一种专用包。"
+            OcrBackend.NPU -> "需要支持 QNN 的安装包，以及适配设备的专用模型包。"
+            OcrBackend.PP_OCR -> "适合清晰文字；复杂漫画字可能有错漏。"
+        }
+        Text(
+            detail, style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        if (backend.needsModelFolder) {
+            OutlinedButton(onClick = {
+                runCatching { folderPicker.launch(null) }.onFailure { notice = "无法打开系统文件选择器" }
+            }) { Text("选择专用模型文件夹") }
+            TextButton(onClick = { refresh++ }) { Text("重新检测") }
+            ModelDownloadButton("下载 OCR 原始模型", "https://huggingface.co/jzhang533/PaddleOCR-VL-For-Manga/tree/main")
+            Text("原始权重需转换后才能用于平板。", style = MaterialTheme.typography.bodySmall)
+        }
+        notice?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
+    }
+}
+
+@Composable
+private fun ModelDownloadButton(label: String, url: String) {
+    val handler = LocalUriHandler.current
+    var failed by remember(url) { mutableStateOf(false) }
+    TextButton(onClick = { failed = runCatching { handler.openUri(url) }.isFailure }) { Text(label) }
+    if (failed) Text("无法打开下载页，请检查是否安装了浏览器。", color = MaterialTheme.colorScheme.error)
 }
 
 private fun contextCacheDir(): File =
@@ -382,171 +535,140 @@ private fun SettingsSection(title: String, content: @Composable () -> Unit) {
 
 @Composable
 private fun TranslateSection() {
+    val modes = listOf(
+        "ondevice" to "设备识别文字",
+        "backend" to "电脑处理整页",
+        "sidecar" to "旧版翻译服务",
+    )
+    var mode by remember {
+        mutableStateOf(CsSettings.get("translate_engine", "sidecar")
+            .let { saved -> if (modes.any { it.first == saved }) saved else "ondevice" })
+    }
+    Text("选好处理方式后，在阅读时点「翻译」为这本书开启。", style = MaterialTheme.typography.bodySmall)
+    SettingsChoice("由谁处理", modes, mode) {
+        mode = it
+        CsSettings.set("translate_engine", it)
+        CsSettings.save()
+    }
+    when (mode) {
+        "ondevice" -> {
+            Text("手机或平板识别漫画里的文字。接下来选由谁把文字翻译出来。",
+                 style = MaterialTheme.typography.bodySmall)
+            var local by remember { mutableStateOf(CsSettings.bool("llm_local_enabled", false)) }
+            SettingsChoice(
+                "生成译文",
+                listOf(false to "网关（如 LiteLLM）", true to "设备上的模型"),
+                local,
+            ) {
+                if (it && !local) CsSettings.setBool("llm_remote_fallback", false)
+                local = it
+                CsSettings.setBool("llm_local_enabled", it)
+                CsSettings.save()
+            }
+            Spacer(Modifier.height(6.dp))
+            if (local) LocalLlmSection() else LlmGatewaySection()
+            SettingsSection("文字识别（OCR）") { OfflineOcrSection() }
+        }
+        "backend" -> ComputerTranslationSection()
+        "sidecar" -> LegacyTranslationSection()
+    }
+}
+
+@Composable
+private fun ComputerTranslationSection() {
+    val scope = rememberCoroutineScope()
+    var url by remember { mutableStateOf(CsSettings.get("backend_url", "")) }
+    var status by remember { mutableStateOf<String?>(null) }
+    var busy by remember { mutableStateOf(false) }
+    Text("设备把整页发到电脑识字和翻译。这里填 ComicShelf 的 cs-backend 地址（默认 8787），不填 LiteLLM 地址。",
+         style = MaterialTheme.typography.bodySmall)
+    OutlinedTextField(url, { url = it; status = null }, label = { Text("电脑翻译服务地址") },
+        placeholder = { Text("http://电脑的局域网IP:8787") },
+        enabled = !busy, singleLine = true, modifier = Modifier.fillMaxWidth())
+    Spacer(Modifier.height(8.dp))
+    Row {
+        Button(enabled = !busy, onClick = {
+            url = com.comicshelf.app.reader.OnDeviceTranslator.normalizedBackend(url)
+            CsSettings.set("backend_url", url)
+            CsSettings.save()
+            status = "电脑服务地址已保存"
+        }) { Text("保存地址") }
+        Spacer(Modifier.width(8.dp))
+        TextButton(enabled = !busy && url.isNotBlank(), onClick = {
+            val address = com.comicshelf.app.reader.OnDeviceTranslator.normalizedBackend(url)
+            busy = true
+            scope.launch {
+                status = withContext(Dispatchers.IO) {
+                    runCatching {
+                        val conn = java.net.URL("$address/health").openConnection() as java.net.HttpURLConnection
+                        try {
+                            conn.connectTimeout = 4000
+                            conn.readTimeout = 4000
+                            val health = org.json.JSONObject(conn.inputStream.bufferedReader().use { it.readText() })
+                            when {
+                                !health.optBoolean("ok") -> "地址可访问，但不是可用的 ComicShelf 翻译服务"
+                                health.optJSONObject("ocr")?.optBoolean("ready") == false ->
+                                    "已连接，电脑端的文字识别模型还没就绪"
+                                health.optJSONObject("llm")?.optBoolean("ok") == false ->
+                                    "已连接，电脑端的翻译模型还没就绪"
+                                else -> "已连接，电脑翻译服务可用"
+                            }
+                        } finally {
+                            conn.disconnect()
+                        }
+                    }.getOrElse { "连接失败：请检查服务是否已启动、地址是否正确" }
+                }
+                busy = false
+            }
+        }) { Text(if (busy) "检测中…" else "检测连接") }
+    }
+    status?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
+}
+
+@Composable
+private fun LegacyTranslationSection() {
     val scope = rememberCoroutineScope()
     var url by remember { mutableStateOf(CsSettings.get("translate_service_url", "")) }
     var src by remember { mutableStateOf(CsSettings.get("source_lang", "日本語")) }
     var dst by remember { mutableStateOf(CsSettings.get("target_lang", "简体中文")) }
-    var enabled by remember { mutableStateOf(CsSettings.bool("translate_enabled", false)) }
-    var health by remember { mutableStateOf<String?>(null) }
-
-    // ---- engine mode -------------------------------------------------------
-    var engine by remember { mutableStateOf(CsSettings.get("translate_engine", "sidecar")) }
-    Row(verticalAlignment = Alignment.CenterVertically) {
-        Text("引擎", Modifier.width(64.dp))
-        listOf("sidecar" to "旁车 (PC)", "ondevice" to "端侧 GPU",
-               "backend" to "本机后端").forEach { (k, label) ->
-            TextButton(onClick = {
-                engine = k
-                CsSettings.set("translate_engine", k)
-                CsSettings.save()
-            }) {
-                Text(if (engine == k) "●$label" else label,
-                     color = if (engine == k) MaterialTheme.colorScheme.primary
-                     else MaterialTheme.colorScheme.onSurface)
-            }
-        }
-    }
-
-    if (engine == "backend") {
-        var bUrl by remember { mutableStateOf(CsSettings.get("backend_url",
-            com.comicshelf.app.reader.OnDeviceTranslator.DEFAULT_BACKEND)) }
-        var bHealth by remember { mutableStateOf<String?>(null) }
-        OutlinedTextField(bUrl, { bUrl = it },
-                          label = { Text("后端地址 http://Mac-IP:8787 (adb reverse 可用 127.0.0.1)") },
-                          placeholder = { Text("未配置") },
-                          singleLine = true, modifier = Modifier.fillMaxWidth())
-        Spacer(Modifier.height(8.dp))
-        Row {
-            Button(onClick = {
-                val norm = com.comicshelf.app.reader.OnDeviceTranslator.normalizedBackend(bUrl)
-                bUrl = norm   // 回显归一化后的值（少写 http:// 会被自动补全）
-                CsSettings.set("backend_url", norm)
-                CsSettings.save()
-            }) { Text("保存后端地址") }
-            Spacer(Modifier.width(8.dp))
-            Button(onClick = {
-                scope.launch {
-                    bHealth = withContext(Dispatchers.IO) {
-                        val u = com.comicshelf.app.reader.OnDeviceTranslator.normalizedBackend(bUrl)
-                        if (u.isEmpty()) {
-                            "请先填写后端地址（Mac 的局域网 IP:8787；USB 可用 adb reverse tcp:8787 后填 http://127.0.0.1:8787）"
-                        } else try {
-                            val conn = java.net.URL(u + "/health")
-                                .openConnection() as java.net.HttpURLConnection
-                            conn.connectTimeout = 3000
-                            conn.readTimeout = 3000
-                            val t = conn.inputStream.use {
-                                it.readBytes().toString(Charsets.UTF_8)
-                            }
-                            conn.disconnect()
-                            t.take(220)
-                        } catch (e: Throwable) { "连接失败: ${e.message}" }
-                    }
-                }
-            }) { Text("测试") }
-        }
-        bHealth?.let {
-            Spacer(Modifier.height(4.dp))
-            Text(it, style = MaterialTheme.typography.bodySmall,
-                 color = MaterialTheme.colorScheme.onSurfaceVariant)
-        }
-        Spacer(Modifier.height(4.dp))
-        Text(
-            "本机后端：Mac 侧 cs-backend（CTBD 检测 + PaddleOCR-VL 识别, MPS 加速）" +
-                "与 llama-server（Hy-MT2, Metal）承担 OCR 与翻译；端侧只做墨迹擦除/排版。" +
-                "手机需与 Mac 同网（或 adb reverse tcp:8787）。",
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
-        Spacer(Modifier.height(8.dp))
-    }
-
-    if (engine == "ondevice") {
-        var gpu by remember { mutableStateOf(CsSettings.bool("ocr_gpu", true)) }
-        SettingRow("OCR 用 GPU (Adreno/Vulkan)") {
-            Switch(checked = gpu, onCheckedChange = {
-                gpu = it
-                CsSettings.setBool("ocr_gpu", it)
-                CsSettings.save()
-            })
-        }
-        var llmUrl by remember { mutableStateOf(CsSettings.get("llm_url", "")) }
-        var llmKey by remember { mutableStateOf(CsSettings.get("llm_key", "")) }
-        var llmModel by remember { mutableStateOf(CsSettings.get("llm_model", "")) }
-        OutlinedTextField(llmUrl, { llmUrl = it },
-                          label = { Text("LLM 地址 http://IP:PORT/v1/chat/completions") },
-                          singleLine = true, modifier = Modifier.fillMaxWidth())
-        Spacer(Modifier.height(8.dp))
-        Row {
-            OutlinedTextField(llmKey, { llmKey = it }, label = { Text("API Key") },
-                              singleLine = true, modifier = Modifier.weight(1f))
-            Spacer(Modifier.width(8.dp))
-            OutlinedTextField(llmModel, { llmModel = it }, label = { Text("模型") },
-                              singleLine = true, modifier = Modifier.weight(1f))
-        }
-        Spacer(Modifier.height(8.dp))
-        Text(
-            "端侧模式：文本检测（NPU）+ PaddleOCR-VL-For-Manga 识别（NPU，与 Windows CUDA 同权重），" +
-                "LLM 走上面配置的 OpenAI 兼容接口。模型目录：cacheDir/models 或 " +
-                "/sdcard/ComicShelfModels。",
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
-        Spacer(Modifier.height(8.dp))
-        Button(onClick = {
-            CsSettings.set("llm_url", llmUrl)
-            CsSettings.set("llm_key", llmKey)
-            CsSettings.set("llm_model", llmModel)
-            CsSettings.save()
-        }) { Text("保存 LLM 配置") }
-        Spacer(Modifier.height(8.dp))
-    }
-
-    SettingRow("启用翻译") {
-        Switch(checked = enabled, onCheckedChange = {
-            enabled = it
-            CsSettings.setBool("translate_enabled", it)
-            NativeBridge.translateConfigure(null, null, null, -1, -1, -1, it)
-        })
-    }
-    if (engine != "ondevice") {
-        OutlinedTextField(url, { url = it }, label = { Text("旁车地址 http://IP:8674") },
-                          singleLine = true, modifier = Modifier.fillMaxWidth())
-        Spacer(Modifier.height(8.dp))
-        Row {
-            OutlinedTextField(src, { src = it }, label = { Text("源语言") },
-                              singleLine = true, modifier = Modifier.weight(1f))
-            Spacer(Modifier.width(8.dp))
-            OutlinedTextField(dst, { dst = it }, label = { Text("目标语言") },
-                              singleLine = true, modifier = Modifier.weight(1f))
-        }
-        Spacer(Modifier.height(8.dp))
-        Row {
-            Button(onClick = {
-                CsSettings.set("translate_service_url", url)
-                CsSettings.set("source_lang", src)
-                CsSettings.set("target_lang", dst)
-                NativeBridge.translateConfigure(url, src, dst, -1, -1, -1, enabled)
-                CsSettings.save()
-            }) { Text("保存") }
-            Spacer(Modifier.width(8.dp))
-            TextButton(onClick = {
-                scope.launch(Dispatchers.IO) {
-                    health = try {
-                        NativeBridge.translateHealth(4000)
-                    } catch (t: Throwable) {
-                        "{\"ok\":false,\"error\":\"${t.message}\"}"
-                    }
-                }
-            }) { Text("测试连接") }
-        }
-        health?.let {
-            Text(it, style = MaterialTheme.typography.bodySmall,
-                 color = if (it.contains("\"ok\":true")) MaterialTheme.colorScheme.primary
-                 else MaterialTheme.colorScheme.error)
-        }
+    var status by remember { mutableStateOf<String?>(null) }
+    var busy by remember { mutableStateOf(false) }
+    Text("已在电脑上使用旧版 ComicShelf 翻译服务时选这一项。LiteLLM 请用「设备识别文字」。",
+         style = MaterialTheme.typography.bodySmall)
+    OutlinedTextField(url, { url = it; status = null }, label = { Text("旧版服务地址") },
+        placeholder = { Text("http://电脑的局域网IP:8674") },
+        enabled = !busy, singleLine = true, modifier = Modifier.fillMaxWidth())
+    Row {
+        OutlinedTextField(src, { src = it }, label = { Text("原文语言") },
+            enabled = !busy, singleLine = true, modifier = Modifier.weight(1f))
+        Spacer(Modifier.width(8.dp))
+        OutlinedTextField(dst, { dst = it }, label = { Text("译文语言") },
+            enabled = !busy, singleLine = true, modifier = Modifier.weight(1f))
     }
     Spacer(Modifier.height(8.dp))
+    Button(enabled = !busy && url.isNotBlank(), onClick = {
+        val (address, source, target) = Triple(url.trim(), src, dst)
+        busy = true
+        scope.launch {
+            status = withContext(Dispatchers.IO) {
+                runCatching {
+                    NativeBridge.translateConfigure(address, source, target, -1, -1, -1,
+                        CsSettings.bool("translate_enabled", false))
+                    CsSettings.save()
+                    val probe = org.json.JSONObject(NativeBridge.translateHealth(4000))
+                    if (probe.optBoolean("ok")) "配置已保存，服务可用"
+                    else "配置已保存，连接失败：${probe.optString("error")}"
+                }.getOrElse { "检测失败：请检查旧版服务地址" }
+            }
+            busy = false
+        }
+    }) { Text(if (busy) "检测中…" else "保存并检测") }
+    status?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
+}
+
+@Composable
+private fun TranslationCacheSection() {
+    val scope = rememberCoroutineScope()
     // ---- 存储占用 + 一键释放（翻译档案 + 封面缓存；均为无上限的本地缓存）---------
     var storageTick by remember { mutableStateOf(0) }
     var confirmRelease by remember { mutableStateOf(false) }

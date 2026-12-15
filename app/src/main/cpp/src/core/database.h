@@ -119,6 +119,11 @@ public:
                           const std::string& dir_rel, bool recursive,
                           bool fav_only, int read_state, int64_t exclude_id);
 
+    int64_t next_book_id(int64_t lib_id, const std::string& search,
+                         SortKey sort, bool desc,
+                         const std::string& dir_rel, bool recursive,
+                         bool fav_only, int read_state, int64_t current_id);
+
     std::vector<Book> page_books(int64_t lib_id, const std::string& search,
                                  SortKey sort, bool desc, int64_t offset, int limit,
                                  const std::string& dir_rel = "", bool recursive = true,

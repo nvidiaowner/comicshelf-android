@@ -19,18 +19,20 @@ struct SmbChange {
     int action = 0;   // 1=新增 2=删除 3=修改 4=改名(旧名) 5=改名(新名)
 };
 
+enum class SmbWatchState { Connecting, Watching, Retrying, Unsupported };
+
 // 回调在工作线程上调用，每次一批（内部已做事件去重/合并）。
 class SmbWatcher {
 public:
     using Callback = std::function<void(const std::vector<SmbChange>&)>;
     virtual ~SmbWatcher() = default;
     virtual void stop() = 0;
-    // 是否还在监视（服务端不支持 / 连接断开后为 false）
-    virtual bool alive() const = 0;
+    virtual void recheck() = 0;
+    virtual SmbWatchState state() const = 0;
 };
 
 // dir_rel 为共享内相对路径（'/' 开头，'/' = 共享根）。
-// 服务器不支持 CHANGE_NOTIFY 时返回 nullptr 并填充 err。
+// 连接和订阅在后台进行，由 state() 区分连接中、断线和服务端不支持。
 std::shared_ptr<SmbWatcher> make_smb_watcher(const SmbConfig& cfg, const std::string& dir_rel,
                                              SmbWatcher::Callback cb, std::string* err);
 
